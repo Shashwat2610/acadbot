@@ -1,62 +1,33 @@
-<!DOCTYPE html>
-<html lang="en" data-theme="light">
-<head>
-  <meta charset="UTF-8" />
-  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
-  <title>AcadBot – Analytics & Evaluation Report</title>
+{% extends "base.html" %}
 
-  <!-- Fonts -->
-  <link
-    href="https://fonts.googleapis.com/css2?family=Playfair+Display:wght@700;800&family=Plus+Jakarta+Sans:wght@400;500;600;700&display=swap"
-    rel="stylesheet"
-  />
+{% block title %}Usage and match rate | AcadBot{% endblock %}
+{% block description %}Usage, match rate and most-asked questions for the assistant.{% endblock %}
+{% block meta %}<meta name="robots" content="noindex" />{% endblock %}
 
-  <!-- Styles -->
-  <link rel="stylesheet" href="{{ url_for('static', filename='css/base.css') }}" />
-  <link rel="stylesheet" href="{{ url_for('static', filename='css/analytics.css') }}" />
-</head>
-<body>
+{% block styles %}
+<link rel="stylesheet" href="{{ asset('css/analytics.css') }}" />
+{% endblock %}
 
-<!-- ══ NAVBAR ═══════════════════════════════════════════════════════════════ -->
-<nav>
-  <a class="nav-logo" href="/">
-    <div class="nav-icon">🎓</div>
-    <span class="nav-title">KES <span>AcadBot</span></span>
-  </a>
-
-  <div class="nav-right">
-    <button class="btn-theme" id="themeToggle" title="Toggle dark mode" onclick="toggleTheme()">🌙</button>
-    <a class="nav-back" href="/">← Back to Website</a>
-  </div>
-</nav>
-
-<!-- ══ PAGE ══════════════════════════════════════════════════════════════════ -->
-<div class="page">
-
-  <!-- Header banner -->
-  <div class="page-header">
-    <div class="header-badge">
-      <div class="badge-dot"></div>
-      <span>Live Analytics</span>
+{% block content %}
+<div class="container page">
+  <header class="page-head">
+    <div>
+      <h1>Usage and match rate</h1>
+      <p>Live figures from the assistant's logs. This page refreshes every 30 seconds.</p>
     </div>
-    <h1>📊 Analytics & Evaluation Report</h1>
-    <p>NLP accuracy · Website scraping cache · Intent distribution · Unique users · Most asked questions</p>
-    <button class="refresh-btn" onclick="load()">🔄 Refresh</button>
-  </div>
+    <div class="page-head__actions">
+      <p class="updated" id="lastUpdated" role="status">Loading&hellip;</p>
+      <button class="btn btn--secondary" id="refreshBtn" type="button">Refresh</button>
+    </div>
+  </header>
 
-  <div class="last-updated" id="lastUpdated">Last updated: —</div>
-
-  <!-- Dynamic content injected by analytics.js -->
   <div id="content">
-    <div class="loading">
-      <div class="spinner"></div>
-      Loading live analytics…
-    </div>
+    <p class="state-msg">Loading figures&hellip;</p>
   </div>
-
 </div>
+{% endblock %}
 
-<!-- ══ SCRIPTS ═══════════════════════════════════════════════════════════════ -->
-<script type="module" src="{{ url_for('static', filename='js/analytics.js') }}"></script>
-</body>
-</html>
+{% block scripts %}
+<span id="analyticsSource" data-url="{{ data_url }}" hidden></span>
+<script type="module" src="{{ asset('js/analytics.js') }}"></script>
+{% endblock %}

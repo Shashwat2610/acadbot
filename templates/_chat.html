@@ -1,0 +1,54 @@
+<div class="scrim" id="scrim"></div>
+
+<aside class="chat" id="chat" role="dialog" aria-modal="true" aria-labelledby="chatTitle" inert>
+  <header class="chat__head">
+    <div>
+      <h2 class="chat__title" id="chatTitle">AcadBot</h2>
+      <p class="chat__subtitle">Based on college publications</p>
+    </div>
+    <div class="chat__tools">
+      <button class="icon-btn icon-btn--sm" id="chatClear" type="button" aria-label="Clear conversation" title="Clear conversation">
+        <svg class="icon" viewBox="0 0 24 24" aria-hidden="true"><path d="M4 7h16M10 11v6M14 11v6M6 7l1 12a2 2 0 0 0 2 2h6a2 2 0 0 0 2-2l1-12M9 7V4h6v3"/></svg>
+      </button>
+      <button class="icon-btn icon-btn--sm" id="chatExport" type="button" aria-label="Download conversation as text" title="Download conversation">
+        <svg class="icon" viewBox="0 0 24 24" aria-hidden="true"><path d="M12 4v11M7 11l5 5 5-5M5 20h14"/></svg>
+      </button>
+      <button class="icon-btn icon-btn--sm" id="chatClose" type="button" aria-label="Close assistant" title="Close">
+        <svg class="icon" viewBox="0 0 24 24" aria-hidden="true"><path d="M6 6l12 12M18 6 6 18"/></svg>
+      </button>
+    </div>
+  </header>
+
+  <div class="tabs" role="tablist" aria-label="Assistant views">
+    <button class="tabs__tab" id="tabChat" role="tab" type="button" aria-selected="true" aria-controls="paneChat">Conversation</button>
+    <button class="tabs__tab" id="tabHist" role="tab" type="button" aria-selected="false" aria-controls="paneHist" tabindex="-1">History</button>
+  </div>
+
+  <p class="chat__note" id="chatNote" role="status"></p>
+
+  <section class="chat__pane" id="paneChat" role="tabpanel" aria-labelledby="tabChat">
+    <div class="messages" id="msgs" role="log" aria-live="polite" aria-relevant="additions">
+      <div class="empty" id="emptyState">
+        <p class="empty__title">Ask about your college</p>
+        <p class="empty__text">Programmes, exams, attendance, admission, fees and campus services. Typos are fine.</p>
+        <ul class="starters">
+          <li><button type="button" data-ask="What are the Sem 6 B.Sc. IT subjects?">What are the Sem 6 B.Sc. IT subjects?</button></li>
+          <li><button type="button" data-ask="When are the exam dates?">When are the exam dates?</button></li>
+          <li><button type="button" data-ask="What is the attendance rule?">What is the attendance rule?</button></li>
+          <li><button type="button" data-ask="How do I apply for admission?">How do I apply for admission?</button></li>
+          <li><button type="button" data-ask="What is the fee structure?">What is the fee structure?</button></li>
+        </ul>
+      </div>
+    </div>
+
+    <form class="composer" id="chatForm" autocomplete="off">
+      <label class="sr-only" for="chatInput">Your question</label>
+      <input class="input" id="chatInput" name="message" type="text" maxlength="500" enterkeyhint="send" placeholder="Type your question" />
+      <button class="btn btn--primary" type="submit">Send</button>
+    </form>
+  </section>
+
+  <section class="chat__pane" id="paneHist" role="tabpanel" aria-labelledby="tabHist" hidden>
+    <div class="history" id="histList"></div>
+  </section>
+</aside>

@@ -1,126 +1,73 @@
-# AcadBot 🎓
+# AcadBot
 
-AcadBot is an academic assistant built to make it easier for college students to find information related to their studies and college life. Students can ask questions about courses, syllabus, examinations, attendance, fees, admissions and more, all in one place.
+Question-and-answer assistant for college students and applicants. Flask backend with a rule-based
+knowledge base (no external AI service); plain HTML, CSS and JavaScript modules on the front end.
 
-Instead of searching through different pages and documents, AcadBot brings commonly needed academic information together through a simple chat interface.
+## Tests
+    python -m unittest
 
-## Features
+## Run locally
+    pip install -r requirements.txt
+    python app.py            # http://localhost:5000
 
-- **Academic Chatbot** – Ask questions and get answers about college-related topics.
-- **Course Information** – Explore different programmes, eligibility and course details.
-- **Semester-wise Syllabus** – Find subjects covered in different semesters.
-- **Academic Calendar** – Check upcoming academic events and important dates.
-- **Suggested Questions** – Quickly explore common student queries.
-- **Analytics Dashboard** – View chatbot usage, popular topics and feedback statistics.
-- **Dark & Light Mode** – Switch between themes based on your preference.
-- **Responsive Design** – Access the website across desktop, tablet and mobile devices.
+Environment variables:
 
-## Built With
+- `SECRET_KEY` (required unless `FLASK_DEBUG=1`). Generate one: `python -c "import secrets; print(secrets.token_hex(32))"`
+- `/analytics` is public and shows numbers only, never the questions typed.
+- `TRUST_PROXY=1` if your host sits behind a proxy, so the rate limit sees real addresses.
+- `DATABASE_URL` (optional). A Postgres connection string; data then survives redeploys. Without it, SQLite is used.
+- `DATABASE_PATH` (optional). SQLite file, default `data/acadbot.db`. On a host, put it on a persistent disk.
 
-- Python
-- Flask
-- HTML5
-- CSS3
-- JavaScript
-- JSON
+## Structure
+    app.py                  Flask routes, knowledge base, matching engine
+    curriculum_data.py      Syllabus for every programme (edit this each year)
+    clock.py                India Standard Time
+    storage.py              SQLite storage
+    fees.py                 Fee amounts; answers by programme and year
+    calendar_data.py        Academic calendar as data (edit this each year). Feeds the calendar answer
+                            and the "Coming up" list on the home page
+    curriculum.py           Builds the semester-wise knowledge-base entries from curriculum_data.py;
+                            also holds the programme directory shown on the home page (PROGRAMME_GROUPS)
+    templates/
+      base.html             Layout: head, header, footer, theme bootstrap
+      index.html            Home page (hero, topics, programmes, how it works)
+      analytics.html        Usage and match-rate report
+      _chat.html            Assistant drawer markup
+      _footer.html
+      error.html            404 / 405 / 500 page
+    static/css/
+      base.css              Design tokens (colour, type, spacing), reset, buttons, header, footer
+      index.css             Home page
+      chat.css              Assistant drawer
+      analytics.css         Analytics page
+    static/js/
+      site.js, theme.js     Theme toggle, mobile menu (also loaded on error pages via error.js)
+      chat.js, format.js    Drawer logic; turns plain-text answers into structured markup
+      analytics.js          Report rendering
 
-## Getting Started
+## Adding content
+Add an entry to `KNOWLEDGE_BASE` in `app.py` (phrases, keywords, response). Answers are plain text:
+first line is the title, `HEADING:` lines become section headings, `• Label : value` lines become
+label/value rows. Any element with `data-ask="question"` sends that question to the assistant.
 
-Follow these steps to run AcadBot locally.
+## Keeping content current
+- The home page's programme table comes from `PROGRAMME_GROUPS` in `curriculum.py` (duration, eligibility, link).
+- The academic calendar lives in `calendar_data.py`; the calendar answer and the home page's "Coming up" list are built from it.
+- Other dates live in these `KNOWLEDGE_BASE` entries: `admission`, `atkt`, `internal_marks`, `exam_schedule`,
+  `results_grading`, `holidays`. Update them each year from the published academic calendar.
+- Fee amounts and fee answers live in `fees.py`. `bscit_overview` and the programme overviews (`bca`, `bms`, ...) hold duration and
+  eligibility. Re-check these each year.
+- Syllabus: edit `curriculum_data.py` only. It holds every programme's semester-wise subjects; `curriculum.py` generates a
+  "BMS Sem 3 subjects" answer for each semester and a "BMS syllabus" overview. Placeholder rows in the published pages are
+  left out, not guessed.
+- Semesters VII and VIII are blank for BCA, BMS, BBA, BAF, BFM and BMM because they had not been published when this was
+  checked. Syllabi from other universities do not apply, so they were not used.
+- Unit-by-unit detail inside the individual B.Sc. IT subject entries (units, practicals) comes from an earlier syllabus
+  and has not been re-verified. The "core subjects" and career lists in the programme overviews were not re-checked.
 
-### 1. Clone the repository
-
-```bash
-git clone https://github.com/Shashwat2610/acadbot.git
-```
-
-### 2. Open the project folder
-
-```bash
-cd acadbot
-```
-
-### 3. Install the dependencies
-
-```bash
-pip install -r requirements.txt
-```
-
-### 4. Run the application
-
-```bash
-python app.py
-```
-
-### 5. Open in your browser
-
-Visit:
-
-```text
-http://localhost:5000
-```
-
-## Project Structure
-
-```text
-acadbot/
-│
-├── app.py
-├── curriculum.py
-├── curriculum_data.py
-├── calendar_data.py
-├── requirements.txt
-├── Procfile
-│
-├── templates/
-│   ├── base.html
-│   ├── index.html
-│   ├── _chat.html
-│   ├── analytics.html
-│   ├── error.html
-│   └── _footer.html
-│
-└── static/
-    ├── css/
-    │   ├── base.css
-    │   ├── index.css
-    │   ├── chat.css
-    │   └── analytics.css
-    │
-    └── js/
-        ├── site.js
-        ├── theme.js
-        ├── chat.js
-        ├── format.js
-        ├── index.js
-        ├── analytics.js
-        └── error.js
-```
-
-## How It Works
-
-AcadBot uses a Flask backend with a rule-based knowledge base to understand student questions and return relevant academic information.
-
-The frontend is built using HTML, CSS and JavaScript, with JavaScript handling the chatbot interactions and dynamic content.
-
-No external AI service is required for the chatbot to work.
-
-## Updating Academic Information
-
-Academic information can be updated directly in the project files:
-
-- `curriculum_data.py` – Update programme syllabi and semester subjects.
-- `curriculum.py` – Manage programme information and generate syllabus entries.
-- `calendar_data.py` – Update academic events and important dates.
-- `app.py` – Manage chatbot knowledge-base entries and responses.
-
-## Future Improvements
-
-- Expand the academic knowledge base.
-- Improve question matching.
-- Add more academic programmes and information.
-- Enhance the chatbot experience.
-
-## Author
-
-Developed as an academic project to make college-related information easier for students to access.
+## Performance and safety (in app.py)
+- Static files use versioned URLs (`asset('css/base.css')` adds `?v=<content hash>`) and are cached for a year; pages revalidate; API
+  responses are `no-store`.
+- HTML, CSS, JS, JSON and SVG are gzip-compressed. Security headers are set on every response.
+- `/favicon.ico`, `/apple-touch-icon.png` and `/robots.txt` are served. `/analytics` and the API are disallowed for crawlers.
+- Errors: people get a styled page; API paths get JSON.

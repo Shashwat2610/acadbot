@@ -1,24 +1,56 @@
 # =============================================================================
-#  KES ACADBOT  —  Academic Chatbot for KES' Shroff College
-#  Pure knowledge-base NLP (no external API required)
+#  ACADBOT  —  Academic Chatbot for college students
+#  Rule-based question matching over a fixed knowledge base
 #  Clean, modular structure — easy to read and extend
 # =============================================================================
 
-from flask import Flask, render_template, request, jsonify, session
-import re, uuid, random, json, os
-from datetime import datetime, timedelta
-from collections import Counter
+from __future__ import annotations
+
+from flask import Flask, Response, render_template, request, jsonify, send_from_directory, session, url_for
+from fees import all_fees, fees_answer, programmes_in, years_in
+import re, uuid, os
+import storage
+import clock
+from datetime import timedelta
+from collections import Counter, defaultdict, deque
+from functools import lru_cache
+from time import monotonic
+from werkzeug.middleware.proxy_fix import ProxyFix
+import gzip
+import hashlib
+from werkzeug.exceptions import HTTPException
+from calendar_data import calendar_answer, upcoming
+from curriculum import install_curriculum, programme_groups
 
 app = Flask(__name__)
-app.secret_key = "kes_acadbot_2025"
+app.secret_key = os.environ.get("SECRET_KEY")
+if not app.secret_key:
+    if os.environ.get("FLASK_DEBUG") != "1":
+        raise RuntimeError("Set the SECRET_KEY environment variable (or FLASK_DEBUG=1 for local development).")
+    app.secret_key = "local-development-only"
+app.config.update(SESSION_COOKIE_SAMESITE="Lax", MAX_CONTENT_LENGTH=16 * 1024)
+if os.environ.get("TRUST_PROXY") == "1":  # set on hosts that sit behind a proxy
+    app.wsgi_app = ProxyFix(app.wsgi_app)
+
+RATE_LIMIT = 120                 # writes per minute from one address (a campus may share one)
+_hits = defaultdict(deque)
+
+
+@app.before_request
+def limit_writes():
+    if request.method != "POST":
+        return None
+    now, hits = monotonic(), _hits[request.remote_addr]
+    while hits and now - hits[0] > 60:
+        hits.popleft()
+    if len(hits) >= RATE_LIMIT:
+        return jsonify({"error": "Too many messages. Please wait a minute."}), 429
+    hits.append(now)
 
 # ─────────────────────────────────────────────────────────────────────────────
 #  FILE PATHS  —  all persistent data lives in the /data folder
 # ─────────────────────────────────────────────────────────────────────────────
-DATA_DIR   = os.path.join(os.path.dirname(__file__), "data")
-HIST_FILE  = os.path.join(DATA_DIR, "history.json")
-STATS_FILE = os.path.join(DATA_DIR, "stats.json")
-os.makedirs(DATA_DIR, exist_ok=True)
+storage.init()
 
 
 # =============================================================================
@@ -43,35 +75,29 @@ KNOWLEDGE_BASE = {
 
     "college_overview": {
         "phrases": [
-            "about kes college", "about kes shroff college", "about the college",
+            "about the college",
             "college information", "college details", "tell me about this college",
-            "what is kes shroff", "history of college", "college established",
+            "history of college", "college established",
             "naac grade", "iso certified", "autonomous college", "affiliated university",
         ],
         "keywords": ["naac", "autonomous", "affiliated", "accreditation", "iso"],
         "response": (
-            "KES' Shroff College — College Overview\n\n"
-            "Full Name  : KES' B.K. Shroff College of Arts & M.H. Shroff College of Commerce\n"
-            "Location   : Bhulabhai Desai Road, Kandivali (W), Mumbai – 400067\n"
-            "Founded    : 1989\n"
-            "Status     : NAAC 'A' Grade | ISO 9001:2015 Certified | Autonomous College\n"
-            "Affiliated : University of Mumbai\n\n"
-            "Contact:\n"
-            "• Phone   : 022-41914500\n"
-            "• Email   : office@kessc.edu.in\n"
-            "• Website : kessc.edu.in"
+            "College Overview\n\n"
+            "Founded : 1989\n"
+            "Status  : NAAC 'A' Grade | ISO 9001:2015 Certified | Autonomous College\n\n"
+            "Ask me about programmes, admission, exams, fees or campus facilities."
         )
     },
 
     "courses_offered": {
         "phrases": [
             "all courses", "courses offered", "list of courses",
-            "what courses does kes offer", "programs available",
+            "what courses does the college offer", "programs available",
             "which degree can i take", "all programs", "departments",
         ],
         "keywords": ["courses", "programs", "departments", "degree", "stream"],
         "response": (
-            "KES' Shroff College — All Courses Offered\n\n"
+            "All Courses Offered\n\n"
             "SCIENCE & IT:\n"
             "• B.Sc. IT  (Information Technology)\n"
             "• B.Sc.     (Data Science)\n"
@@ -96,8 +122,8 @@ KNOWLEDGE_BASE = {
             "• M.Com     (Accountancy)\n"
             "• M.Com     (Management)\n"
             "• M.A.      (Economics)\n\n"
-            "Duration: UG = 3 years (6 semesters) | PG = 2 years (4 semesters)\n"
-            "Ask me about any specific course for full details!"
+            "Duration: UG = 3 years (degree) or 4 years (Honours), depending on the programme | PG = 2 years (4 semesters)\n"
+            "Ask about a specific course for details."
         )
     },
 
@@ -109,23 +135,27 @@ KNOWLEDGE_BASE = {
             "admission form", "first year admission", "fy admission",
             "admission for bsc it", "admission for bcom", "admission for bms",
             "admission eligibility", "when does admission start",
-            "admission 2025", "new admission", "apply for admission",
+            "admission 2025", "admission 2026", "new admission", "apply for admission",
         ],
         "keywords": ["admission", "apply", "enroll", "registration", "eligibility"],
         "response": (
-            "Admission Process — KES' Shroff College\n\n"
+            "Admission Process\n\n"
             "HOW TO APPLY:\n"
-            "• Online portal : enrollonline.co.in/Registration/Apply/kessc\n"
-            "• University portal : muugadmission.samarth.edu.in\n\n"
-            "TIMELINE 2025:\n"
-            "• FY Admission window : 27 May – 15 Jun 2025\n"
-            "• Academic year starts : 09 Jun 2025\n"
-            "• FY lectures begin    : 16 Jun 2025\n\n"
-            "ELIGIBILITY:\n"
-            "• B.Sc. IT / BCA / BMS / BBA : HSC pass with 45% minimum\n"
-            "• B.Com / BAF / BBI / BFM    : HSC pass (any stream)\n"
-            "• BMM / BATM / B.A.           : HSC pass\n"
-            "• M.Com                       : B.Com with 45% minimum\n\n"
+            "• Apply through the college's online admission portal (ask the college office for the link)\n\n"
+            "TIMELINE 2026-27:\n"
+            "• FY Admission window : 26 May – 15 Jun 2026\n"
+            "• Academic term starts : 03 Jun 2026\n"
+            "• FY lectures begin    : 15 Jun 2026\n"
+            "Dates for the next intake are not published yet. Check the college's admission notice for updates.\n\n"
+            "ELIGIBILITY (HSC unless stated):\n"
+            "• B.Sc. IT, DS, AI : Mathematics and Statistics; min 45% (open) or 40% (reserved)\n"
+            "• BCA              : Mathematics and Statistics; min 50% (open) or 45% (reserved); MAH CET\n"
+            "• BMS, BBA         : min 50% (general) or 45% (reserved); MAH CET\n"
+            "• BAF, BBI, BFM    : min 45% (open) or 40% (reserved)\n"
+            "• B.Com            : Maharashtra State Board or equivalent\n"
+            "• BMM              : English and a language or Information Technology\n"
+            "• BATM, B.A.       : HSC pass\n"
+            "• M.Com            : Any bachelor's degree with min 45%\n\n"
             "DOCUMENTS NEEDED:\n"
             "• HSC / Degree marksheet\n"
             "• Aadhar card\n"
@@ -133,7 +163,7 @@ KNOWLEDGE_BASE = {
             "• Caste certificate (if applicable)\n"
             "• Passport-size photographs\n"
             "• Bank account details\n\n"
-            "Admission is merit-based as per University of Mumbai norms."
+            "Admission is merit-based. BCA, BMS and BBA also need a MAH CET score."
         )
     },
 
@@ -147,82 +177,41 @@ KNOWLEDGE_BASE = {
         ],
         "keywords": ["bscit", "b.sc it"],
         "response": (
-            "B.Sc. IT — Bachelor of Science in Information Technology\n\n"
-            "Duration   : 3 years (6 semesters)\n"
-            "Eligibility: HSC pass with minimum 45% (any stream)\n"
-            "Credits    : 22 per semester\n"
-            "Affiliation: University of Mumbai (Autonomous)\n\n"
+            "B.Sc. IT: Bachelor of Science in Information Technology\n\n"
+            "Duration   : 4 years (8 semesters, Honours)\n"
+            "Eligibility: HSC with Mathematics and Statistics; min 45% (open) or 40% (reserved)\n"
+            "\n"
             "FOCUS AREAS:\n"
-            "• Programming (Python, Java, JavaScript)\n"
-            "• Networking & Cyber Security\n"
-            "• Web & Mobile Development\n"
-            "• Cloud Computing & IoT\n"
-            "• AI / ML & Data Science\n"
-            "• Blockchain & FinTech\n\n"
+            "• Programming and software development\n"
+            "• Database management\n"
+            "• Web technologies\n"
+            "• Networking and cyber security\n"
+            "• Software engineering\n"
+            "• Cloud fundamentals\n\n"
             "CAREER OPTIONS:\n"
             "• Software Developer / Web Developer\n"
-            "• Network Engineer / Cyber Security Analyst\n"
-            "• Data Analyst / AI Engineer\n"
-            "• System Administrator\n"
+            "• System Analyst / Business Analyst\n"
+            "• Database Administrator\n"
+            "• Network Administrator / Cybersecurity Analyst\n"
+            "• IT Support / Cloud Support Engineer\n"
             "• IT Consultant\n\n"
-            "Ask me about Sem 5 or Sem 6 subjects for detailed syllabus!"
+            "Ask for a specific semester, for example 'B.Sc. IT Sem 3 subjects'."
         )
     },
 
-    "bscit_sem5": {
-        "phrases": [
-            "bsc it sem 5", "bsc it semester 5", "sem 5 subjects",
-            "semester 5 subjects", "sem v subjects", "5th sem subjects",
-            "sem 5 syllabus", "subjects in sem 5", "sem5",
-        ],
-        "keywords": [],
-        "response": (
-            "B.Sc. IT — Semester V Subjects (2025-26)\n\n"
-            "MAJOR MANDATORY:\n"
-            "• 25UBIT501 — Network Security               (4 cr)\n"
-            "• 25UBIT502 — Web Development Framework      (2 cr)\n"
-            "• 25UBIT503 — Software Engineering & Agile   (4 cr)\n\n"
-            "MINOR:\n"
-            "• 25UBIT504 — Advanced Java                  (4 cr)\n\n"
-            "ELECTIVE (choose any 1):\n"
-            "• 25UBIT505 — Mobile App Development\n"
-            "• 25UBIT506 — Functional & Reactive Programming\n"
-            "• 25UBIT507 — Advanced Database Programming\n\n"
-            "VOCATIONAL / SKILL:\n"
-            "• 25UBIT508 — Figma                          (2 cr)\n\n"
-            "FIELD PROJECT:\n"
-            "• 25UBIT509 — Field Project                  (2 cr)\n\n"
-            "Total Credits: 22"
-        )
-    },
 
-    "bscit_sem6": {
-        "phrases": [
-            "bsc it sem 6", "bsc it semester 6", "sem 6 subjects",
-            "semester 6 subjects", "sem vi subjects", "6th sem subjects",
-            "sem 6 syllabus", "subjects in sem 6", "sem6",
-            "subjects of semester 6",
-        ],
-        "keywords": [],
-        "response": (
-            "B.Sc. IT — Semester VI Subjects (2025-26)\n\n"
-            "MAJOR MANDATORY:\n"
-            "• 25UBIT601 — Full-Stack Web Dev / MERN      (4 cr)\n"
-            "• 25UBIT602 — Blockchain                     (2 cr)\n"
-            "• 25UBIT603 — Internet of Things (IoT)       (4 cr)\n\n"
-            "MINOR:\n"
-            "• 25UBIT604 — Software Testing               (4 cr)\n\n"
-            "ELECTIVE (choose any 1):\n"
-            "• 25UBIT605 — Spring Boot\n"
-            "• 25UBIT606 — Game Programming with Python\n"
-            "• 25UBIT607 — AI-Driven Software Development\n\n"
-            "ON JOB TRAINING:\n"
-            "• OJT       — On Job Training                (4 cr)\n\n"
-            "Total Credits: 22"
-        )
-    },
 
     # ─── INDIVIDUAL B.Sc. IT SUBJECTS ────────────────────────────────────────
+
+    "flutter": {
+        "phrases": ["flutter", "flutter subject", "tell me about flutter", "flutter app development"],
+        "keywords": ["flutter"],
+        "response": (
+            "Flutter\n\n"
+            "Type: Major | Semester VI\n\n"
+            "Listed as a Major subject in B.Sc. IT Semester VI. Detailed units are in the IT department's syllabus booklet."
+        )
+    },
 
     "network_security": {
         "phrases": [
@@ -231,14 +220,14 @@ KNOWLEDGE_BASE = {
         ],
         "keywords": ["netsec"],
         "response": (
-            "Network Security (25UBIT501)\n\n"
-            "Type: Major Mandatory | Credits: 4 | Marks: 150\n\n"
+            "Network Security\n\n"
+            "Type: Minor | Semester V\n\n"
             "UNITS:\n"
-            "1. Intro & Threats       — CIA Triad, malware, DoS/DDoS\n"
-            "2. Cryptography          — AES, RSA, TLS/SSL, digital signatures\n"
-            "3. Security Technologies — Firewalls, VPNs, IDS/IPS\n"
-            "4. Wireless & Web Sec    — WPA3, OWASP Top 10\n"
-            "5. Monitoring & Law      — Wireshark, Nmap, IT Act\n\n"
+            "1. Intro & Threats: CIA Triad, malware, DoS/DDoS\n"
+            "2. Cryptography: AES, RSA, TLS/SSL, digital signatures\n"
+            "3. Security Technologies: Firewalls, VPNs, IDS/IPS\n"
+            "4. Wireless & Web Sec: WPA3, OWASP Top 10\n"
+            "5. Monitoring & Law: Wireshark, Nmap, IT Act\n\n"
             "PRACTICALS: Wireshark analysis, AES in Python, Nmap scanning, OWASP ZAP"
         )
     },
@@ -250,13 +239,13 @@ KNOWLEDGE_BASE = {
         ],
         "keywords": ["mern", "fullstack"],
         "response": (
-            "Full-Stack Web Development — MERN Stack (25UBIT601)\n\n"
-            "Type: Major Mandatory | Credits: 4 | Marks: 150\n\n"
+            "Full-Stack Web Development: MERN Stack\n\n"
+            "Type: Major | Semester VI\n\n"
             "MERN STACK:\n"
-            "• M — MongoDB   (NoSQL database)\n"
-            "• E — Express.js (backend framework)\n"
-            "• R — React.js   (frontend library)\n"
-            "• N — Node.js    (JavaScript runtime)\n\n"
+            "• M: MongoDB   (NoSQL database)\n"
+            "• E: Express.js (backend framework)\n"
+            "• R: React.js   (frontend library)\n"
+            "• N: Node.js    (JavaScript runtime)\n\n"
             "Topics: REST APIs, JWT auth, state management, deployment, CI/CD"
         )
     },
@@ -268,14 +257,14 @@ KNOWLEDGE_BASE = {
         ],
         "keywords": [],
         "response": (
-            "Internet of Things — IoT (25UBIT603)\n\n"
-            "Type: Major Mandatory | Credits: 4 | Marks: 150\n\n"
+            "Internet of Things: IoT\n\n"
+            "Type: Minor | Semester VI\n\n"
             "UNITS:\n"
-            "1. IoT Architecture  — layers, devices, gateways, cloud\n"
-            "2. Sensors           — types, interfacing, data collection\n"
-            "3. Microcontrollers  — Arduino & Raspberry Pi\n"
-            "4. Protocols         — MQTT, HTTP, CoAP, Zigbee\n"
-            "5. Cloud & Security  — AWS IoT, Azure IoT, IoT security\n\n"
+            "1. IoT Architecture: layers, devices, gateways, cloud\n"
+            "2. Sensors: types, interfacing, data collection\n"
+            "3. Microcontrollers: Arduino & Raspberry Pi\n"
+            "4. Protocols: MQTT, HTTP, CoAP, Zigbee\n"
+            "5. Cloud & Security: AWS IoT, Azure IoT, IoT security\n\n"
             "PRACTICALS: Arduino wiring, Raspberry Pi GPIO, MQTT pub/sub"
         )
     },
@@ -287,13 +276,11 @@ KNOWLEDGE_BASE = {
         ],
         "keywords": ["web3"],
         "response": (
-            "Blockchain (25UBIT602)\n\n"
-            "Type: Major Mandatory | Credits: 2 | Marks: 150\n\n"
-            "Topics:\n"
-            "• Distributed ledger technology\n"
-            "• Consensus mechanisms — PoW, PoS\n"
-            "• Ethereum & smart contracts (Solidity basics)\n"
-            "• Real-world blockchain applications & DeFi"
+            "Blockchain\n\n"
+            "Blockchain is no longer listed in the B.Sc. IT Semester VI curriculum on the college website.\n"
+            "Semester VI Major subjects are now Full-Stack Web Development (MERN), Flutter and Software Testing.\n\n"
+            "Blockchain Technology is still offered as a value-added certificate course by the IT department.\n\n"
+            "Ask me about Sem 6 subjects for the full list."
         )
     },
 
@@ -304,8 +291,8 @@ KNOWLEDGE_BASE = {
         ],
         "keywords": ["selenium", "junit"],
         "response": (
-            "Software Testing (25UBIT604)\n\n"
-            "Type: Minor | Credits: 4 | Marks: 150\n\n"
+            "Software Testing\n\n"
+            "Type: Major | Semester VI\n\n"
             "Topics:\n"
             "• Black-box & white-box testing\n"
             "• Unit, integration, system, acceptance testing\n"
@@ -322,8 +309,8 @@ KNOWLEDGE_BASE = {
         ],
         "keywords": [],
         "response": (
-            "Advanced Java (25UBIT504)\n\n"
-            "Type: Minor | Credits: 4 | Marks: 150\n\n"
+            "Advanced Java\n\n"
+            "Type: Major | Semester V\n\n"
             "Topics: JDBC, Servlets, JSP, Hibernate ORM,\n"
             "Spring framework, multithreading, enterprise Java.\n\n"
             "Practicals: CRUD with JDBC, Servlet login, Spring MVC mini app."
@@ -337,14 +324,14 @@ KNOWLEDGE_BASE = {
         ],
         "keywords": ["sdlc", "scrum", "agile", "devops"],
         "response": (
-            "Software Engineering & Agile Methodologies (25UBIT503)\n\n"
-            "Type: Major Mandatory | Credits: 4 | Marks: 150\n\n"
+            "Software Engineering & Agile Methodologies\n\n"
+            "Type: Major | Semester V\n\n"
             "UNITS:\n"
-            "1. SDLC Models    — Waterfall, Spiral, V-Model, Agile\n"
-            "2. Requirements   — SRS, UML diagrams\n"
-            "3. Design         — MVC, Microservices, Design Patterns\n"
-            "4. Agile & DevOps — Scrum, Kanban, JIRA, Docker, CI/CD\n"
-            "5. Testing        — TDD, Selenium, JUnit, versioning"
+            "1. SDLC Models: Waterfall, Spiral, V-Model, Agile\n"
+            "2. Requirements: SRS, UML diagrams\n"
+            "3. Design: MVC, Microservices, Design Patterns\n"
+            "4. Agile & DevOps: Scrum, Kanban, JIRA, Docker, CI/CD\n"
+            "5. Testing: TDD, Selenium, JUnit, versioning"
         )
     },
 
@@ -355,8 +342,8 @@ KNOWLEDGE_BASE = {
         ],
         "keywords": ["android", "flutter", "kotlin"],
         "response": (
-            "Mobile App Development (25UBIT505)\n\n"
-            "Type: Elective | Credits: 4 | Marks: 150\n\n"
+            "Mobile App Development\n\n"
+            "Type: Elective | Semester V\n\n"
             "Topics: Android/cross-platform development,\n"
             "activity lifecycle, REST API integration, Firebase,\n"
             "UI components, app publishing on Play Store."
@@ -370,8 +357,8 @@ KNOWLEDGE_BASE = {
         ],
         "keywords": ["spring"],
         "response": (
-            "Spring Boot (25UBIT605)\n\n"
-            "Type: Elective | Credits: 4 | Marks: 150\n\n"
+            "Spring Boot\n\n"
+            "Type: Elective | Semester VI\n\n"
             "Topics: Spring MVC, Spring Data JPA, Spring Security,\n"
             "Hibernate integration, microservices with Spring Cloud,\n"
             "building and securing REST APIs."
@@ -385,8 +372,8 @@ KNOWLEDGE_BASE = {
         ],
         "keywords": ["pygame", "gaming"],
         "response": (
-            "Game Programming with Python (25UBIT606)\n\n"
-            "Type: Elective | Credits: 4 | Marks: 150\n\n"
+            "Game Programming with Python\n\n"
+            "Type: Elective | Semester VI\n\n"
             "Topics: Pygame library, game loop, sprites, collision detection,\n"
             "physics simulation, scoring systems, AI opponents (Minimax algorithm),\n"
             "level design."
@@ -400,8 +387,8 @@ KNOWLEDGE_BASE = {
         ],
         "keywords": [],
         "response": (
-            "AI-Driven Software Development (25UBIT607)\n\n"
-            "Type: Elective | Credits: 4 | Marks: 150\n\n"
+            "AI-Driven Software Development\n\n"
+            "Type: Elective | Semester VI\n\n"
             "Topics: Integrating AI/ML into applications,\n"
             "NLP pipelines, computer vision APIs, AI-assisted coding,\n"
             "ML model deployment with Flask/FastAPI."
@@ -415,11 +402,10 @@ KNOWLEDGE_BASE = {
         ],
         "keywords": [],
         "response": (
-            "Web Development Framework (25UBIT502)\n\n"
-            "Type: Major Mandatory | Credits: 2 | Marks: 150\n\n"
-            "Topics: Frontend frameworks (React, Angular, Vue),\n"
-            "backend with Node/Express, REST API development,\n"
-            "state management, deployment."
+            "Web Development Framework\n\n"
+            "This subject is no longer listed in the B.Sc. IT Semester V curriculum on the college website.\n"
+            "Semester V Major subjects are now Advanced Java, Indian Knowledge Systems for Computing, Intelligence and Data Traditions, and Software Engineering & Agile Methodologies.\n\n"
+            "Ask me about Sem 5 subjects for the full list."
         )
     },
 
@@ -440,10 +426,10 @@ KNOWLEDGE_BASE = {
         ],
         "keywords": ["bcom", "b.com", "commerce"],
         "response": (
-            "B.Com — Bachelor of Commerce\n\n"
-            "Duration   : 3 years (6 semesters)\n"
-            "Eligibility: HSC pass (any stream)\n"
-            "Affiliation: University of Mumbai\n\n"
+            "B.Com: Bachelor of Commerce\n\n"
+            "Duration   : 3 years (degree) or 4 years (8 semesters, Honours)\n"
+            "Eligibility: HSC (Std. XII) from the Maharashtra State Board or an equivalent examination\n"
+            "\n"
             "CORE SUBJECTS:\n"
             "• Financial Accounting & Bookkeeping\n"
             "• Cost Accounting & Management Accounting\n"
@@ -453,11 +439,7 @@ KNOWLEDGE_BASE = {
             "• Auditing & Assurance\n"
             "• Commerce & Business Management\n"
             "• Foundation of IT\n\n"
-            "SEMESTER-WISE TOPICS:\n"
-            "• Sem I & II : Basics of accounting, economics, law\n"
-            "• Sem III & IV: Cost accounting, taxation, auditing\n"
-            "• Sem V & VI : Advanced accounting, management, project\n\n"
-            "CAREER OPTIONS:\n"
+                        "CAREER OPTIONS:\n"
             "• Accountant / Tax Consultant / Auditor\n"
             "• Banking & Finance sector\n"
             "• Government exams (CA, CMA, CS preparation)\n"
@@ -465,113 +447,11 @@ KNOWLEDGE_BASE = {
         )
     },
 
-    "bcom_sem1": {
-        "phrases": [
-            "bcom sem 1", "b.com semester 1", "bcom first semester",
-            "bcom sem 1 subjects", "b.com sem 1 syllabus",
-        ],
-        "keywords": [],
-        "response": (
-            "B.Com — Semester I Subjects\n\n"
-            "• Financial Accounting — I\n"
-            "• Business Economics   — I\n"
-            "• Business Communication\n"
-            "• Foundation Course — I (Environmental Studies)\n"
-            "• Mathematical & Statistical Techniques — I\n"
-            "• Commerce — I (Business Environment)\n\n"
-            "Passing marks: 40% per subject"
-        )
-    },
 
-    "bcom_sem2": {
-        "phrases": [
-            "bcom sem 2", "b.com semester 2", "bcom second semester",
-            "bcom sem 2 subjects", "b.com sem 2 syllabus",
-        ],
-        "keywords": [],
-        "response": (
-            "B.Com — Semester II Subjects\n\n"
-            "• Financial Accounting — II\n"
-            "• Business Economics   — II\n"
-            "• Business Law         — I\n"
-            "• Foundation Course    — II (Social Awareness)\n"
-            "• Mathematical & Statistical Techniques — II\n"
-            "• Commerce — II (Insurance & Risk Management)\n\n"
-            "Passing marks: 40% per subject"
-        )
-    },
 
-    "bcom_sem3": {
-        "phrases": [
-            "bcom sem 3", "b.com semester 3", "bcom third semester",
-            "bcom sem 3 subjects", "bcom sy sem 3",
-        ],
-        "keywords": [],
-        "response": (
-            "B.Com — Semester III Subjects\n\n"
-            "• Financial Accounting — III\n"
-            "• Cost Accounting — I\n"
-            "• Business Law — II (Company Law basics)\n"
-            "• Commerce — III (Export Marketing)\n"
-            "• IT in Accounting — I\n"
-            "• Foundation Course — III\n\n"
-            "Passing marks: 40% per subject"
-        )
-    },
 
-    "bcom_sem4": {
-        "phrases": [
-            "bcom sem 4", "b.com semester 4", "bcom fourth semester",
-            "bcom sem 4 subjects", "bcom sy sem 4",
-        ],
-        "keywords": [],
-        "response": (
-            "B.Com — Semester IV Subjects\n\n"
-            "• Financial Accounting — IV\n"
-            "• Cost Accounting — II\n"
-            "• Direct Tax\n"
-            "• Commerce — IV (Entrepreneurship)\n"
-            "• IT in Accounting — II\n"
-            "• Research Methodology (Optional)\n\n"
-            "Passing marks: 40% per subject"
-        )
-    },
 
-    "bcom_sem5": {
-        "phrases": [
-            "bcom sem 5", "b.com semester 5", "bcom fifth semester",
-            "bcom sem 5 subjects", "bcom ty sem 5",
-        ],
-        "keywords": [],
-        "response": (
-            "B.Com — Semester V Subjects\n\n"
-            "• Financial Accounting — V (Advanced)\n"
-            "• Management Accounting\n"
-            "• Indirect Tax (GST)\n"
-            "• Auditing & Assurance — I\n"
-            "• Commerce — V (Operations Management)\n"
-            "• Elective (Investment Analysis / Export Management)\n\n"
-            "Passing marks: 40% per subject"
-        )
-    },
 
-    "bcom_sem6": {
-        "phrases": [
-            "bcom sem 6", "b.com semester 6", "bcom sixth semester",
-            "bcom sem 6 subjects", "bcom ty sem 6",
-        ],
-        "keywords": [],
-        "response": (
-            "B.Com — Semester VI Subjects\n\n"
-            "• Financial Accounting — VI (Advanced)\n"
-            "• Management Accounting — II\n"
-            "• Indirect Tax — II\n"
-            "• Auditing & Assurance — II\n"
-            "• Commerce — VI (Strategic Management)\n"
-            "• Project Work\n\n"
-            "Passing marks: 40% per subject"
-        )
-    },
 
     # ─── BAF ─────────────────────────────────────────────────────────────────
 
@@ -584,10 +464,10 @@ KNOWLEDGE_BASE = {
         ],
         "keywords": ["baf", "accountancy", "finance course"],
         "response": (
-            "BAF — Bachelor of Accounting & Finance\n\n"
-            "Duration   : 3 years (6 semesters)\n"
-            "Eligibility: HSC pass (any stream), min 45% preferred\n"
-            "Affiliation: University of Mumbai\n\n"
+            "BAF: Bachelor of Accounting & Finance\n\n"
+            "Duration   : 3 years (degree) or 4 years (8 semesters, Honours)\n"
+            "Eligibility: HSC with min 45% (open) or 40% (reserved)\n"
+            "\n"
             "CORE SUBJECTS:\n"
             "• Financial Accounting (Advanced)\n"
             "• Cost Accounting & Management Accounting\n"
@@ -597,45 +477,16 @@ KNOWLEDGE_BASE = {
             "• Company Law & Securities Regulation\n"
             "• Investment Analysis & Portfolio Management\n"
             "• Financial Services & Markets\n\n"
-            "SEMESTER-WISE FOCUS:\n"
-            "• Sem I & II : Accounting basics, Business Law, Economics\n"
-            "• Sem III & IV: Cost Accounting, Taxation, Auditing\n"
-            "• Sem V & VI : Advanced Finance, Portfolio Mgmt, Project\n\n"
-            "CAREER OPTIONS:\n"
+                        "CAREER OPTIONS:\n"
             "• Chartered Accountant (CA) preparation\n"
             "• Cost & Management Accountant (CMA)\n"
             "• Finance Manager / CFO track\n"
             "• Investment Analyst / Equity Researcher\n"
             "• Banking & Insurance sector\n\n"
-            "BAF is ideal for students aiming for CA, CMA, CS professional courses."
+            "BAF suits students planning to take the CA, CMA or CS exams."
         )
     },
 
-    "baf_sem_subjects": {
-        "phrases": [
-            "baf sem 1", "baf sem 2", "baf sem 3", "baf sem 4",
-            "baf sem 5", "baf sem 6", "baf semester subjects", "baf syllabus semester",
-        ],
-        "keywords": [],
-        "response": (
-            "BAF — Semester-wise Subjects\n\n"
-            "SEM I & II (Foundation):\n"
-            "• Financial Accounting I & II\n"
-            "• Business Law, Economics, Statistics\n"
-            "• Cost Accounting basics\n\n"
-            "SEM III & IV (Core):\n"
-            "• Advanced Accounting\n"
-            "• Taxation (Direct & Indirect)\n"
-            "• Auditing & Company Law\n"
-            "• Corporate Finance\n\n"
-            "SEM V & VI (Advanced):\n"
-            "• Investment Analysis & Portfolio Management\n"
-            "• Advanced Taxation\n"
-            "• Financial Reporting\n"
-            "• Project Work\n\n"
-            "Ask me for specific semester subjects if needed!"
-        )
-    },
 
     # ─── BBI ─────────────────────────────────────────────────────────────────
 
@@ -648,10 +499,10 @@ KNOWLEDGE_BASE = {
         ],
         "keywords": ["bbi", "banking insurance"],
         "response": (
-            "BBI — Bachelor of Banking & Insurance\n\n"
-            "Duration   : 3 years (6 semesters)\n"
-            "Eligibility: HSC pass (any stream)\n"
-            "Affiliation: University of Mumbai\n\n"
+            "BBI: Bachelor of Banking & Insurance\n\n"
+            "Duration   : 3 years (degree) or 4 years (8 semesters, Honours)\n"
+            "Eligibility: HSC with min 45% (open) or 40% (reserved)\n"
+            "\n"
             "CORE SUBJECTS:\n"
             "• Principles of Banking & Bank Management\n"
             "• Banking Law & Practice\n"
@@ -683,10 +534,10 @@ KNOWLEDGE_BASE = {
         ],
         "keywords": ["bms", "management studies"],
         "response": (
-            "BMS — Bachelor of Management Studies\n\n"
-            "Duration   : 3 years (6 semesters)\n"
-            "Eligibility: HSC pass with minimum 45%\n"
-            "Affiliation: University of Mumbai\n\n"
+            "BMS: Bachelor of Management Studies\n\n"
+            "Duration   : 4 years (8 semesters, Honours)\n"
+            "Eligibility: HSC with min 50% (general) or 45% (reserved); admission through the MAH CET\n"
+            "\n"
             "CORE SUBJECTS:\n"
             "• Principles of Management\n"
             "• Business Communication & Soft Skills\n"
@@ -699,11 +550,7 @@ KNOWLEDGE_BASE = {
             "• International Business\n"
             "• Entrepreneurship Development\n"
             "• Research Methodology & Project\n\n"
-            "SEMESTER-WISE FOCUS:\n"
-            "• Sem I & II : Foundation — Management basics, economics, law\n"
-            "• Sem III & IV: Core — HR, Marketing, Finance, Operations\n"
-            "• Sem V & VI : Advanced — Strategy, International business, Project\n\n"
-            "CAREER OPTIONS:\n"
+                        "CAREER OPTIONS:\n"
             "• Business Manager / Management Trainee\n"
             "• HR Manager / Recruiter\n"
             "• Marketing Executive / Brand Manager\n"
@@ -713,33 +560,6 @@ KNOWLEDGE_BASE = {
         )
     },
 
-    "bms_sem_subjects": {
-        "phrases": [
-            "bms sem 1", "bms sem 2", "bms sem 3", "bms sem 4",
-            "bms sem 5", "bms sem 6", "bms semester subjects",
-            "bms syllabus semester",
-        ],
-        "keywords": [],
-        "response": (
-            "BMS — Semester-wise Subjects\n\n"
-            "SEM I & II (Foundation):\n"
-            "• Principles of Management\n"
-            "• Business Communication\n"
-            "• Business Economics I & II\n"
-            "• Business Law, Statistics\n\n"
-            "SEM III & IV (Core):\n"
-            "• Financial Management & Accounting\n"
-            "• HRM & Organisational Behaviour\n"
-            "• Marketing Management\n"
-            "• Operations & Production Management\n\n"
-            "SEM V & VI (Advanced):\n"
-            "• Strategic Management\n"
-            "• International Business & Export-Import\n"
-            "• Entrepreneurship Development\n"
-            "• Research Methodology & Project Work\n\n"
-            "Ask me for any specific BMS subject details!"
-        )
-    },
 
     # ─── BBA ─────────────────────────────────────────────────────────────────
 
@@ -752,10 +572,10 @@ KNOWLEDGE_BASE = {
         ],
         "keywords": ["bba", "business administration"],
         "response": (
-            "BBA — Bachelor of Business Administration\n\n"
-            "Duration   : 3 years (6 semesters)\n"
-            "Eligibility: HSC pass with minimum 45%\n"
-            "Affiliation: University of Mumbai\n\n"
+            "BBA: Bachelor of Business Administration\n\n"
+            "Duration   : 4 years (8 semesters, Honours)\n"
+            "Eligibility: HSC with min 50% (general) or 45% (reserved); admission through the MAH CET\n"
+            "\n"
             "CORE SUBJECTS:\n"
             "• Business Management & Leadership\n"
             "• Business Communication\n"
@@ -788,10 +608,10 @@ KNOWLEDGE_BASE = {
         ],
         "keywords": ["bmm", "mass media", "journalism", "advertising"],
         "response": (
-            "BMM — Bachelor of Mass Media\n\n"
-            "Duration   : 3 years (6 semesters)\n"
-            "Eligibility: HSC pass (any stream)\n"
-            "Affiliation: University of Mumbai\n\n"
+            "BMM: BA in Multimedia and Mass Communication (BAMMC)\n\n"
+            "Duration   : 4 years (8 semesters, Honours)\n"
+            "Eligibility: HSC (Std. XII) with English and a language or Information Technology\n"
+            "\n"
             "CORE SUBJECTS:\n"
             "• Print Journalism & Feature Writing\n"
             "• Broadcast Media (TV & Radio)\n"
@@ -802,8 +622,9 @@ KNOWLEDGE_BASE = {
             "• Film Studies & Scriptwriting\n"
             "• Media Laws & Ethics\n"
             "• Research Methods in Media\n\n"
-            "SPECIALIZATIONS (Sem V & VI):\n"
-            "• Advertising, Journalism, or Public Relations\n\n"
+            "SPECIALISATION GROUPS (from Sem II):\n"
+            "• Group 1: Advertising\n"
+            "• Group 2: Journalism\n\n"
             "CAREER OPTIONS:\n"
             "• Journalist / Reporter / Editor\n"
             "• Copywriter / Content Writer\n"
@@ -825,25 +646,12 @@ KNOWLEDGE_BASE = {
         ],
         "keywords": ["mcom", "m.com", "postgraduate", "pg commerce"],
         "response": (
-            "M.Com — Master of Commerce\n\n"
+            "M.Com: Master of Commerce\n\n"
             "Duration       : 2 years (4 semesters)\n"
-            "Eligibility    : B.Com / BAF / BBI / BFM with minimum 45%\n"
-            "Specializations: Accountancy | Management\n"
-            "Affiliation    : University of Mumbai\n\n"
-            "M.COM (ACCOUNTANCY) SUBJECTS:\n"
-            "• Advanced Financial Accounting\n"
-            "• Advanced Cost Accounting & Costing\n"
-            "• Advanced Direct & Indirect Taxation\n"
-            "• Auditing & Assurance (Advanced)\n"
-            "• Financial Reporting & Analysis\n"
-            "• Research Methodology & Project\n\n"
-            "M.COM (MANAGEMENT) SUBJECTS:\n"
-            "• Strategic Management\n"
-            "• International Business Management\n"
-            "• Financial Management (Advanced)\n"
-            "• Human Resource Development\n"
-            "• Marketing Management (Advanced)\n"
-            "• Research Methodology & Dissertation\n\n"
+            "Eligibility    : Any bachelor's degree with min 45%\n"
+            "Specializations: Advanced Accounting | Business Management\n"
+            "\n"
+            "Ask me about M.Com Sem 1, 2, 3 or 4 subjects for the full list for each track.\n\n"
             "CAREER OPTIONS:\n"
             "• Lecturer / Professor (after NET/SET)\n"
             "• Senior Accountant / CFO track\n"
@@ -863,9 +671,9 @@ KNOWLEDGE_BASE = {
         "keywords": ["data science"],
         "response": (
             "B.Sc. Data Science\n\n"
-            "Duration   : 3 years (6 semesters)\n"
-            "Eligibility: HSC pass with Mathematics, min 45%\n"
-            "Affiliation: University of Mumbai\n\n"
+            "Duration   : 3 years (degree) or 4 years (8 semesters, Honours)\n"
+            "Eligibility: HSC with Mathematics and Statistics; min 45% (open) or 40% (reserved)\n"
+            "\n"
             "CORE SUBJECTS:\n"
             "• Python Programming & Statistics\n"
             "• Data Wrangling & Visualization\n"
@@ -892,9 +700,9 @@ KNOWLEDGE_BASE = {
         "keywords": [],
         "response": (
             "B.Sc. Artificial Intelligence\n\n"
-            "Duration   : 3 years (6 semesters)\n"
-            "Eligibility: HSC pass with Mathematics, min 45%\n"
-            "Affiliation: University of Mumbai\n\n"
+            "Duration   : 4 years (8 semesters, Honours)\n"
+            "Eligibility: HSC with Mathematics and Statistics; min 45% (open) or 40% (reserved)\n"
+            "\n"
             "CORE SUBJECTS:\n"
             "• Python & Programming Fundamentals\n"
             "• Mathematics for AI (Calculus, Linear Algebra)\n"
@@ -914,49 +722,6 @@ KNOWLEDGE_BASE = {
 
     # ─── BCA SEMESTER SUBJECTS ────────────────────────────────────────────────
 
-    "bca_sem_subjects": {
-        "phrases": [
-            "bca sem 1", "bca sem 2", "bca sem 3", "bca sem 4",
-            "bca sem 5", "bca sem 6", "bca semester subjects",
-            "bca syllabus semester", "bca first year subjects",
-            "bca second year subjects", "bca third year subjects",
-        ],
-        "keywords": [],
-        "response": (
-            "BCA — Semester-wise Subjects\n\n"
-            "SEM I (Foundation):\n"
-            "• Programming in C\n"
-            "• Mathematical Foundations\n"
-            "• Digital Electronics\n"
-            "• Communication Skills\n"
-            "• Office Automation Tools\n\n"
-            "SEM II:\n"
-            "• C++ Programming\n"
-            "• Discrete Mathematics\n"
-            "• Operating Systems\n"
-            "• Accounting & Finance Basics\n\n"
-            "SEM III:\n"
-            "• Data Structures using C\n"
-            "• Database Management Systems\n"
-            "• Java Programming\n"
-            "• Computer Networks\n\n"
-            "SEM IV:\n"
-            "• Advanced Java\n"
-            "• Software Engineering\n"
-            "• Web Technologies (HTML, CSS, JS)\n"
-            "• Linux & Open Source\n\n"
-            "SEM V:\n"
-            "• Python Programming\n"
-            "• Android App Development\n"
-            "• Cyber Security Fundamentals\n"
-            "• Elective (AI / Cloud / Data Science)\n\n"
-            "SEM VI:\n"
-            "• Full Stack Development\n"
-            "• Project Work (Major)\n"
-            "• Emerging Technologies\n"
-            "Passing marks: 40% per subject"
-        )
-    },
 
     # ─── BFM ─────────────────────────────────────────────────────────────────
 
@@ -969,10 +734,10 @@ KNOWLEDGE_BASE = {
         ],
         "keywords": ["bfm", "financial markets", "stock market course"],
         "response": (
-            "BFM — Bachelor of Financial Markets\n\n"
-            "Duration   : 3 years (6 semesters)\n"
-            "Eligibility: HSC pass (any stream)\n"
-            "Affiliation: University of Mumbai\n\n"
+            "BFM: Bachelor of Financial Markets\n\n"
+            "Duration   : 3 years (degree) or 4 years (8 semesters, Honours)\n"
+            "Eligibility: HSC with min 45% (open) or 40% (reserved)\n"
+            "\n"
             "CORE SUBJECTS:\n"
             "• Financial Markets & Capital Markets\n"
             "• Equity, Debt & Derivative Markets\n"
@@ -989,132 +754,19 @@ KNOWLEDGE_BASE = {
             "• Investment Banker\n"
             "• Risk Analyst / Compliance Officer\n"
             "• Financial Planner (CFP)\n\n"
-            "BFM is ideal for students interested in stock markets and investments."
+            "BFM suits students interested in stock markets and investments."
         )
     },
 
-    "bfm_sem_subjects": {
-        "phrases": [
-            "bfm sem 1", "bfm sem 2", "bfm sem 3", "bfm sem 4",
-            "bfm sem 5", "bfm sem 6", "bfm semester subjects",
-            "bfm syllabus semester",
-        ],
-        "keywords": [],
-        "response": (
-            "BFM — Semester-wise Subjects\n\n"
-            "SEM I & II (Foundation):\n"
-            "• Introduction to Financial Markets\n"
-            "• Financial Accounting I & II\n"
-            "• Business Economics, Business Law\n"
-            "• Foundation of Commerce\n\n"
-            "SEM III & IV (Core):\n"
-            "• Equity & Debt Markets\n"
-            "• Derivatives & Commodity Markets\n"
-            "• Cost Accounting, Taxation\n"
-            "• Securities Law & SEBI Regulations\n\n"
-            "SEM V & VI (Advanced):\n"
-            "• Mutual Fund & Portfolio Management\n"
-            "• Investment Banking & Corporate Finance\n"
-            "• Financial Risk Management\n"
-            "• Forex & International Finance\n"
-            "• Project Work\n\n"
-            "Ask for a specific semester if you need more detail!"
-        )
-    },
 
     # ─── BBI SEMESTER SUBJECTS ────────────────────────────────────────────────
 
-    "bbi_sem_subjects": {
-        "phrases": [
-            "bbi sem 1", "bbi sem 2", "bbi sem 3", "bbi sem 4",
-            "bbi sem 5", "bbi sem 6", "bbi semester subjects",
-            "bbi syllabus semester",
-        ],
-        "keywords": [],
-        "response": (
-            "BBI — Semester-wise Subjects\n\n"
-            "SEM I & II (Foundation):\n"
-            "• Principles of Banking\n"
-            "• Financial Accounting I & II\n"
-            "• Business Economics, Business Law\n"
-            "• Introduction to Insurance\n\n"
-            "SEM III & IV (Core):\n"
-            "• Commercial Banking Operations\n"
-            "• Life Insurance & General Insurance\n"
-            "• Cost Accounting, Taxation\n"
-            "• Banking Regulation & Compliance\n\n"
-            "SEM V & VI (Advanced):\n"
-            "• Investment Banking\n"
-            "• Risk Management in Banking & Insurance\n"
-            "• Treasury Operations\n"
-            "• Project Work\n\n"
-            "Ask for a specific semester if you need more detail!"
-        )
-    },
 
     # ─── BBA SEMESTER SUBJECTS ────────────────────────────────────────────────
 
-    "bba_sem_subjects": {
-        "phrases": [
-            "bba sem 1", "bba sem 2", "bba sem 3", "bba sem 4",
-            "bba sem 5", "bba sem 6", "bba semester subjects",
-            "bba syllabus semester",
-        ],
-        "keywords": [],
-        "response": (
-            "BBA — Semester-wise Subjects\n\n"
-            "SEM I & II (Foundation):\n"
-            "• Principles of Management\n"
-            "• Business Communication\n"
-            "• Business Economics I & II\n"
-            "• Accounting & Finance Basics\n"
-            "• Business Law\n\n"
-            "SEM III & IV (Core):\n"
-            "• Marketing Management\n"
-            "• Human Resource Management\n"
-            "• Operations Management\n"
-            "• Financial Management\n"
-            "• Organizational Behaviour\n\n"
-            "SEM V & VI (Advanced):\n"
-            "• Strategic Management\n"
-            "• International Business\n"
-            "• Business Analytics & IT\n"
-            "• Entrepreneurship & Innovation\n"
-            "• Project Work / Internship\n\n"
-            "Passing marks: 40% per subject"
-        )
-    },
 
     # ─── BMM SEMESTER SUBJECTS ────────────────────────────────────────────────
 
-    "bmm_sem_subjects": {
-        "phrases": [
-            "bmm sem 1", "bmm sem 2", "bmm sem 3", "bmm sem 4",
-            "bmm sem 5", "bmm sem 6", "bmm semester subjects",
-            "bmm syllabus semester",
-        ],
-        "keywords": [],
-        "response": (
-            "BMM — Semester-wise Subjects\n\n"
-            "SEM I & II (Foundation):\n"
-            "• Introduction to Mass Communication\n"
-            "• Reporting & Writing for Media\n"
-            "• Media History & Theory\n"
-            "• Photography & Visual Communication\n\n"
-            "SEM III & IV (Core):\n"
-            "• Print Journalism & Magazine Writing\n"
-            "• Broadcast Media (TV & Radio)\n"
-            "• Digital Journalism & Social Media\n"
-            "• Advertising Basics & Brand Communication\n"
-            "• PR & Corporate Communication\n\n"
-            "SEM V & VI (Specialization):\n"
-            "Choose: Advertising | Journalism | Public Relations\n"
-            "• Advanced electives in chosen specialization\n"
-            "• Media Laws & Ethics\n"
-            "• Research & Project Work\n\n"
-            "Passing marks: 40% per subject"
-        )
-    },
 
     # ─── BATM ─────────────────────────────────────────────────────────────────
 
@@ -1127,10 +779,10 @@ KNOWLEDGE_BASE = {
         ],
         "keywords": ["batm", "tourism", "travel management"],
         "response": (
-            "BATM — Bachelor of Arts in Tourism Management\n\n"
+            "BATM: Bachelor of Arts in Tourism Management\n\n"
             "Duration   : 3 years (6 semesters)\n"
             "Eligibility: HSC pass (any stream)\n"
-            "Affiliation: University of Mumbai\n\n"
+            "\n"
             "CORE SUBJECTS:\n"
             "• Introduction to Tourism & Travel Industry\n"
             "• Geography of Tourism\n"
@@ -1153,28 +805,6 @@ KNOWLEDGE_BASE = {
 
     # ─── M.COM SEMESTER SUBJECTS ─────────────────────────────────────────────
 
-    "mcom_sem_subjects": {
-        "phrases": [
-            "mcom sem 1", "mcom sem 2", "mcom sem 3", "mcom sem 4",
-            "mcom semester subjects", "mcom syllabus semester",
-            "m.com subjects", "postgraduate commerce subjects",
-        ],
-        "keywords": [],
-        "response": (
-            "M.Com — Semester-wise Subjects\n\n"
-            "M.COM ACCOUNTANCY:\n"
-            "Sem I: Advanced Financial Accounting, Business Finance, Statistics\n"
-            "Sem II: Advanced Cost Accounting, Auditing, Tax Planning\n"
-            "Sem III: Financial Reporting, Advanced Taxation, Corporate Law\n"
-            "Sem IV: Research Methodology, Dissertation / Project\n\n"
-            "M.COM MANAGEMENT:\n"
-            "Sem I: Strategic Management, Financial Management, Marketing (Advanced)\n"
-            "Sem II: HRD, Operations Management, International Business\n"
-            "Sem III: Business Ethics, Entrepreneurship, Elective\n"
-            "Sem IV: Research Methodology, Dissertation / Project\n\n"
-            "Passing marks: 40% per subject | Dissertation compulsory in Sem IV"
-        )
-    },
 
     # ─── SCHOLARSHIP ─────────────────────────────────────────────────────────
 
@@ -1187,7 +817,7 @@ KNOWLEDGE_BASE = {
         ],
         "keywords": ["scholarship", "freeship", "concession"],
         "response": (
-            "Scholarships & Freeship — KES' Shroff College\n\n"
+            "Scholarships & Freeship\n\n"
             "GOVERNMENT SCHOLARSHIPS:\n"
             "• EBC Freeship : For families with income < Rs 1 lakh/year\n"
             "• OBC / SBC Scholarship : For eligible caste categories\n"
@@ -1199,11 +829,10 @@ KNOWLEDGE_BASE = {
             "• Sports & Cultural achievement-based fee concessions\n\n"
             "HOW TO APPLY:\n"
             "• Apply online at mahadbt.maharashtra.gov.in (state schemes)\n"
-            "• Apply during admission — first month of academic year\n"
+            "• Apply during admission: first month of academic year\n"
             "• Submit income certificate, caste certificate, marksheet\n\n"
             "CONTACT:\n"
-            "• Visit the college office or scholarship helpdesk\n"
-            "• Phone: 022-41914500"
+            "• Visit the college office or scholarship helpdesk"
         )
     },
 
@@ -1218,22 +847,19 @@ KNOWLEDGE_BASE = {
         ],
         "keywords": ["naac", "iqac", "autonomous", "accreditation"],
         "response": (
-            "NAAC & Accreditation — KES' Shroff College\n\n"
+            "NAAC & Accreditation\n\n"
             "• NAAC Grade    : 'A' Grade (Accredited by NAAC)\n"
             "• ISO Status    : ISO 9001:2015 Quality Certified\n"
             "• College Type  : Autonomous College\n"
-            "• Affiliated to : University of Mumbai\n\n"
+            "\n"
             "WHAT AUTONOMOUS MEANS FOR STUDENTS:\n"
-            "• College sets its own exam papers (not Mumbai University)\n"
-            "• More flexible and updated syllabus\n"
-            "• Industry-relevant curriculum\n"
-            "• College issues its own exam and marksheets under UoM\n\n"
+            "• College sets its own exam papers (not the university)\n"
+            "• College issues its own exam and marksheets under the university\n\n"
             "IQAC (Internal Quality Assurance Cell):\n"
             "• Monitors teaching quality and student outcomes\n"
             "• Organizes workshops, seminars, faculty development\n"
             "• Maintains quality benchmarks for accreditation renewal\n\n"
-            "The 'A' grade NAAC status reflects high academic standards,\n"
-            "infrastructure, and student outcomes."
+            "NAAC grades colleges on teaching, infrastructure and student outcomes."
         )
     },
 
@@ -1258,7 +884,7 @@ KNOWLEDGE_BASE = {
             "• Formal/semi-formal attire expected on campus\n"
             "• Formal dress compulsory on exam days and viva days\n\n"
             "ANTI-RAGGING:\n"
-            "• Strict zero-tolerance policy on ragging\n"
+            "• Ragging is not tolerated\n"
             "• Anti-ragging committee and helpline active\n"
             "• Any form of ragging leads to suspension/expulsion\n\n"
             "LIBRARY:\n"
@@ -1266,7 +892,7 @@ KNOWLEDGE_BASE = {
             "• Return books on time to avoid fines\n\n"
             "EXAMINATIONS:\n"
             "• Hall ticket mandatory for appearing in exams\n"
-            "• No copying or malpractice — leads to cancellation of paper\n\n"
+            "• No copying or malpractice: leads to cancellation of paper\n\n"
             "For the full rulebook, visit the college office."
         )
     },
@@ -1281,23 +907,22 @@ KNOWLEDGE_BASE = {
         ],
         "keywords": ["atkt", "backlog", "failed", "kt"],
         "response": (
-            "ATKT — Allowed To Keep Terms\n\n"
+            "ATKT: Allowed To Keep Terms\n\n"
             "ATKT RULES:\n"
             "• You can appear for higher semester exams even if you failed\n"
             "  in the previous semester, subject to conditions\n"
             "• Maximum 2 subjects in ATKT allowed to proceed to next semester\n"
             "• Students with ATKT must clear it within the allowed attempts\n\n"
-            "ATKT EXAM SCHEDULE (2025-26):\n"
-            "• Odd Sem ATKT (backlog): 10–20 Sep 2025\n"
-            "• Even Sem ATKT Form Filling: 10 Dec 2025 – 20 Jan 2026\n"
-            "• Even Sem ATKT Exam: 02–18 Mar 2026\n\n"
-            "ATKT FORM FILLING:\n"
-            "• Odd Sems Form Filling: 26 May – 05 Jun 2025\n"
+            "ATKT EXAM SCHEDULE (2026-27):\n"
+            "• Form filling         : 10 Dec 2026 – 20 Jan 2027\n"
+            "• ATKT Exam (UG & PG)  : 24 Feb – 12 Mar 2027\n\n"
+            "EARLIER ROUND (HELD IN 2026):\n"
+            "• Form filling         : 01–26 May 2026\n"
+            "• Supplementary exam   : 05–22 Jun 2026\n\n"
             "• Forms available at college exam office\n\n"
             "IMPORTANT:\n"
             "• Passing marks: 40% per subject\n"
-            "• For exact ATKT rules per course, check with the exam office\n"
-            "• Phone: 022-41914500"
+            "• For exact ATKT rules per course, check with the exam office"
         )
     },
 
@@ -1311,7 +936,7 @@ KNOWLEDGE_BASE = {
         ],
         "keywords": ["revaluation", "rechecking", "photocopy answer"],
         "response": (
-            "Revaluation / Rechecking — KES' Shroff College\n\n"
+            "Revaluation / Rechecking\n\n"
             "PROCESS:\n"
             "• Apply for revaluation within 15 days of result declaration\n"
             "• Fill the revaluation form at the examination office\n"
@@ -1325,8 +950,7 @@ KNOWLEDGE_BASE = {
             "• If marks increase, original fee is refunded\n\n"
             "CONTACT:\n"
             "• Visit the Examination Office during office hours\n"
-            "• 9 AM – 5 PM, Monday to Saturday\n"
-            "• Phone: 022-41914500"
+            "• 9 AM – 5 PM, Monday to Saturday"
         )
     },
 
@@ -1343,7 +967,7 @@ KNOWLEDGE_BASE = {
         ],
         "keywords": ["career", "job", "scope", "future", "higher studies"],
         "response": (
-            "Career Guide — After Your Degree from KES Shroff College\n\n"
+            "Career Guide: After Your Degree\n\n"
             "B.Sc. IT / BCA:\n"
             "• Software Developer, Web Developer, AI/ML Engineer\n"
             "• Higher studies: MCA, M.Sc. IT, MBA Tech\n\n"
@@ -1362,7 +986,7 @@ KNOWLEDGE_BASE = {
             "• Higher studies: PG Diploma in Hospitality / MBA Tourism\n\n"
             "M.Com:\n"
             "• Professor / Lecturer (after NET/SET), CFO track, Research / PhD\n\n"
-            "Ask me about a specific course for detailed career info!"
+            "Ask about a specific course for more detail."
         )
     },
 
@@ -1379,23 +1003,22 @@ KNOWLEDGE_BASE = {
         ],
         "keywords": ["difference between", "vs", "which is better", "compare courses"],
         "response": (
-            "Course Comparison — KES' Shroff College\n\n"
+            "Course Comparison\n\n"
             "B.COM vs BAF:\n"
-            "• B.Com: General commerce — broader, good for all roles\n"
-            "• BAF  : Specialised in Accounting & Finance — ideal for CA/CMA\n\n"
+            "• B.Com: General commerce, broader and useful for most roles\n"
+            "• BAF  : Accounting & Finance focus; a common route to CA and CMA\n\n"
             "BMS vs BBA:\n"
-            "• BMS: Management Studies — more research and theory focused\n"
-            "• BBA: Business Administration — more practical, industry-ready\n"
-            "• Both lead to MBA. BMS is University of Mumbai specific.\n\n"
+            "• BMS: Management Studies, with more theory and research\n"
+            "• BBA: Business Administration, with a more practical focus\n"
+            "• Both lead to MBA.\n\n"
             "B.Sc. IT vs BCA:\n"
-            "• B.Sc. IT: More focused on IT/tech — networks, security, AI\n"
-            "• BCA     : Broader computer applications — development focused\n"
+            "• B.Sc. IT: More technical, covering networks, security and AI\n"
+            "• BCA     : Broader computer applications, focused on development\n"
             "• Both lead to software careers. B.Sc. IT is slightly more technical.\n\n"
             "BBI vs BFM:\n"
             "• BBI: Banking & Insurance operations\n"
             "• BFM: Stock markets, investments, and financial planning\n\n"
-            "Still unsure? Visit the college and speak to the counsellor!\n"
-            "Phone: 022-41914500"
+            "Still unsure? Speak to the college counsellor."
         )
     },
 
@@ -1403,28 +1026,28 @@ KNOWLEDGE_BASE = {
 
     "sports_activities": {
         "phrases": [
-            "sports facilities", "sports at kes college", "college sports",
+            "sports facilities", "sports at the college", "college sports",
             "extra curricular activities", "clubs at college", "cultural fest",
             "nss", "ncc", "student council", "college events",
             "co curricular", "annual day", "college festival",
         ],
         "keywords": ["sports", "club", "nss", "ncc", "cultural", "fest", "event"],
         "response": (
-            "Sports & Extra-Curricular Activities — KES' Shroff College\n\n"
+            "Sports & Extra-Curricular Activities\n\n"
             "SPORTS:\n"
             "• Cricket, Football, Basketball, Volleyball courts\n"
             "• Table Tennis, Carrom, Chess available\n"
             "• Inter-college and university-level tournaments\n"
             "• Sports scholarship for outstanding athletes\n\n"
             "SOCIAL ACTIVITIES:\n"
-            "• NSS (National Service Scheme) — community service\n"
-            "• NCC (National Cadet Corps) — defence oriented\n\n"
+            "• NSS (National Service Scheme): community service\n"
+            "• NCC (National Cadet Corps): defence oriented\n\n"
             "CLUBS & COMMITTEES:\n"
             "• Student Council (elected representatives)\n"
             "• Drama & Theatre Club\n"
             "• Music & Dance Club\n"
             "• Literary Club & Debating Society\n"
-            "• IT & Coding Club (TechShroff)\n"
+            "• IT & Coding Club\n"
             "• Finance & Investment Club\n"
             "• Entrepreneurship Cell\n\n"
             "ANNUAL EVENTS:\n"
@@ -1445,11 +1068,10 @@ KNOWLEDGE_BASE = {
         ],
         "keywords": ["canteen", "cafeteria", "food", "mess"],
         "response": (
-            "Canteen — KES' Shroff College\n\n"
+            "Canteen\n\n"
             "• Canteen is located on the ground floor of the college building\n"
             "• Timings: 8:30 AM – 5:30 PM (Monday to Saturday)\n"
             "• Serves snacks, meals, beverages, and daily specials\n"
-            "• Hygienic and affordable pricing for students\n"
             "• Seating available inside and outside the canteen area\n\n"
             "For specific menu or pricing queries, visit the canteen directly."
         )
@@ -1466,19 +1088,12 @@ KNOWLEDGE_BASE = {
         ],
         "keywords": ["hostel", "accommodation", "transport", "bus"],
         "response": (
-            "Transport & Accommodation — KES' Shroff College\n\n"
+            "Transport & Accommodation\n\n"
             "HOSTEL:\n"
             "• The college does not have an attached hostel facility\n"
-            "• Students can explore private PG/hostel options near Kandivali\n\n"
+            "• Students can explore private PG/hostel options near the college\n\n"
             "HOW TO REACH COLLEGE:\n"
-            "• Nearest Railway Station: Kandivali (W) — Western Railway Line\n"
-            "  (5-10 minute walk from station to college)\n"
-            "• Bus: BEST buses stop near Bhulabhai Desai Road\n"
-            "• Auto / Cab: Available from Kandivali station\n\n"
-            "ADDRESS:\n"
-            "KES' Shroff College, Bhulabhai Desai Rd,\n"
-            "Kandivali (W), Mumbai – 400067\n\n"
-            "Google Maps: Search 'KES Shroff College Kandivali'"
+            "• Ask the college office for directions and the nearest railway, bus and cab options"
         )
     },
 
@@ -1493,7 +1108,7 @@ KNOWLEDGE_BASE = {
         ],
         "keywords": ["grievance", "complaint", "harassment", "posh"],
         "response": (
-            "Grievance & Complaint — KES' Shroff College\n\n"
+            "Grievance & Complaint\n\n"
             "STUDENT GRIEVANCE CELL:\n"
             "• Handles academic and non-academic grievances\n"
             "• Submit written complaint to the Principal's office\n"
@@ -1506,8 +1121,7 @@ KNOWLEDGE_BASE = {
             "• Anti-ragging committee handles all ragging complaints\n"
             "• You can also report at: antiragging.in\n\n"
             "CONTACT:\n"
-            "• Principal's Office: 022-41914500\n"
-            "• Email: principal@kessc.edu.in"
+            "• Principal's Office: visit during office hours"
         )
     },
 
@@ -1521,10 +1135,10 @@ KNOWLEDGE_BASE = {
         ],
         "keywords": ["hall ticket", "admit card"],
         "response": (
-            "Hall Ticket / Admit Card — KES' Shroff College\n\n"
+            "Hall Ticket / Admit Card\n\n"
             "• Hall tickets are issued before semester exams\n"
             "• Distributed through the college examination office\n"
-            "• Also available on the college website (kessc.edu.in)\n"
+            "• Also available on the college website\n"
             "• Usually released 7–10 days before exam date\n\n"
             "CONDITIONS TO GET HALL TICKET:\n"
             "• Minimum 75% attendance is mandatory\n"
@@ -1533,7 +1147,7 @@ KNOWLEDGE_BASE = {
             "IMPORTANT:\n"
             "• Carry hall ticket + college ID on every exam day\n"
             "• Examinees without hall ticket will NOT be allowed to write exam\n\n"
-            "For issues contact: Examination Office, 022-41914500"
+            "For issues, contact the Examination Office."
         )
     },
 
@@ -1547,7 +1161,7 @@ KNOWLEDGE_BASE = {
         ],
         "keywords": ["internship"],
         "response": (
-            "Internships — KES' Shroff College\n\n"
+            "Internships\n\n"
             "• Training & Placement Cell assists students in finding internships\n"
             "• Companies regularly visit campus for internship offers\n"
             "• Internship portals: Internshala, LinkedIn, Naukri, Indeed\n\n"
@@ -1560,7 +1174,7 @@ KNOWLEDGE_BASE = {
             "OJT (On Job Training) in Sem VI:\n"
             "• Mandatory for B.Sc. IT students\n"
             "• 4 credits | Submit OJT report at end of semester\n\n"
-            "Contact: Placement Cell, KES' Shroff College, 022-41914500"
+            "Contact: the Placement Cell at your college."
         )
     },
 
@@ -1573,15 +1187,14 @@ KNOWLEDGE_BASE = {
         ],
         "keywords": ["attendance", "absent", "bunk", "proxy"],
         "response": (
-            "Attendance Policy — All Courses\n\n"
+            "Attendance Policy: All Courses\n\n"
             "• Minimum required : 75% attendance in each subject\n"
             "• Below 75%        : Detained from semester exams\n"
             "• Medical leave    : Submit medical certificate within 3 days\n\n"
             "INTERNAL MARKS IMPACT:\n"
             "• Attendance contributes 5 marks to internal assessment\n"
             "• 85%+ attendance = full 5 marks\n\n"
-            "Monthly defaulter lists are displayed on the notice board.\n"
-            "Tip: Aim for 85%+ to be safe and score full internal marks!"
+            "Monthly defaulter lists are displayed on the notice board."
         )
     },
 
@@ -1593,18 +1206,14 @@ KNOWLEDGE_BASE = {
         ],
         "keywords": ["internal", "cia"],
         "response": (
-            "Internal Assessment Breakdown — All Courses\n\n"
+            "Internal Assessment Breakdown: All Courses\n\n"
             "• Attendance              : 5 marks\n"
             "• Assignments / Tests     : 10 marks\n"
             "• Unit Test               : 10 marks\n"
             "Total Internal            : 25 marks per subject\n\n"
-            "UNIT TEST SCHEDULE 2025-26:\n"
-            "Odd Semesters (I, III, V):\n"
-            "• Unit Test         : 18–21 Aug 2025\n"
-            "• Additional Test   : 01–04 Sep 2025\n\n"
-            "Even Semesters (II, IV, VI):\n"
-            "• Unit Test         : 28–31 Jan 2026\n"
-            "• Additional Test   : 09–12 Feb 2026"
+            "UNIT TEST SCHEDULE 2026-27:\n"
+            "• Term I  : 18–21 Aug 2026\n"
+            "• Term II : 28–31 Jan 2027"
         )
     },
 
@@ -1616,19 +1225,20 @@ KNOWLEDGE_BASE = {
         ],
         "keywords": ["exam", "examination", "timetable"],
         "response": (
-            "Exam Schedule — KES' Shroff College (2025-26)\n\n"
-            "ODD SEMESTERS (I, III, V) — All Courses:\n"
-            "• Unit Test           : 18–21 Aug 2025\n"
-            "• Additional Unit Test: 01–04 Sep 2025\n"
-            "• Lectures End        : 24 Sep 2025\n"
-            "• Semester Exam       : 08–17 Oct 2025\n\n"
-            "EVEN SEMESTERS (II, IV, VI) — All Courses:\n"
-            "• Unit Test           : 28–31 Jan 2026\n"
-            "• Additional Unit Test: 09–12 Feb 2026\n"
-            "• Lectures End (SY/TY): 07 Mar 2026\n"
-            "• Semester Exam       : 21 Mar – 04 Apr 2026\n\n"
-            "• Result Declaration  : 20 Apr 2026\n"
-            "• ATKT Exam (backlog) : 10–20 Sep 2025\n\n"
+            "Exam Schedule (2026-27)\n\n"
+            "TERM I:\n"
+            "• Unit Test           : 18–21 Aug 2026\n"
+            "• Lectures End        : 30 Sep 2026\n"
+            "• Semester Exam       : 15–24 Oct 2026\n"
+            "• Result Declaration  : 25 Nov 2026\n\n"
+            "TERM II:\n"
+            "• Unit Test           : 28–31 Jan 2027\n"
+            "• Lectures End        : 07 Mar 2027\n"
+            "• Semester Exam       : 21 Mar – 04 Apr 2027\n"
+            "• Result Declaration  : 20 Apr 2027\n\n"
+            "ATKT:\n"
+            "• ATKT Exam (UG & PG) : 24 Feb – 12 Mar 2027\n\n"
+            "Hall ticket and college ID card are compulsory. Report to the examination room 30 minutes before the scheduled time.\n\n"
             "Always check the official college notice board for last-minute changes."
         )
     },
@@ -1642,53 +1252,57 @@ KNOWLEDGE_BASE = {
         ],
         "keywords": ["result", "pass", "fail", "cgpa", "atkt", "marksheet"],
         "response": (
-            "Results & Grading — All Courses\n\n"
-            "• Result Declaration (Even Sems II, IV, VI) : 20 Apr 2026\n"
+            "Results & Grading: All Courses\n\n"
+            "• Result, Term I     : 25 Nov 2026\n"
+            "• Result, Term II    : 20 Apr 2027\n"
             "• Passing Marks      : 40% per subject (internal + external)\n"
             "• ATKT               : Allowed if failing max 2 subjects\n"
-            "• ATKT Exam          : 10–20 Sep 2025 (backlog students)\n"
-            "• ATKT Form Filling  : 10 Dec 2025 – 20 Jan 2026\n\n"
+            "• ATKT Form Filling  : 10 Dec 2026 – 20 Jan 2027\n"
+            "• ATKT Exam          : 24 Feb – 12 Mar 2027\n\n"
             "HOW TO CHECK RESULTS:\n"
-            "• University website : mu.ac.in\n"
-            "• College website    : kessc.edu.in/results\n\n"
+            "• University and college websites, and the college notice board\n\n"
             "REVALUATION:\n"
             "Apply within 15 days of result declaration.\n"
-            "Fee as prescribed by University of Mumbai."
+            "Fee as prescribed by the university."
         )
     },
 
     "academic_calendar": {
         "phrases": [
             "academic calendar", "college schedule", "important dates",
-            "all dates", "full academic calendar", "college calendar 2025",
+            "all dates", "full academic calendar", "college calendar 2025", "college calendar 2026",
         ],
         "keywords": [],
         "response": (
-            "Academic Calendar 2025-26 — KES' Shroff College\n\n"
-            "TERM 1  (Jun – Nov 2025):\n"
-            "• 27 May – 05 Jun : ATKT Form Filling (Odd Sems)\n"
-            "• 09 Jun          : Academic Year Starts\n"
-            "• 10 Jun          : II & III year lectures begin\n"
-            "• 16 Jun          : FY lectures begin\n"
-            "• 18–21 Aug       : Unit Test (Odd Sems)\n"
-            "• 27–31 Aug       : Ganapati Vacation\n"
-            "• 01–04 Sep       : Additional Unit Test (Odd Sems)\n"
-            "• 10–20 Sep       : ATKT Exam (backlog students)\n"
-            "• 24 Sep          : Lectures End (Odd Sems)\n"
-            "• 08–17 Oct       : Semester Exam (I, III, V)\n"
-            "• 20 Oct – 05 Nov : Diwali Vacation\n\n"
-            "TERM 2  (Nov 2025 – Jun 2026):\n"
-            "• 06 Nov          : Sem IV & VI lectures begin\n"
+            "Academic Calendar 2026-27\n\n"
+            "TERM I (May – Nov 2026):\n"
+            "• 01–26 May       : ATKT Form Filling (UG & PG)\n"
+            "• 26 May – 15 Jun : First Year Admission\n"
+            "• 03 Jun          : Academic Term Starts\n"
+            "• 05–22 Jun       : Supplementary / ATKT Exam\n"
+            "• 10 Jun          : Certificate Course Lectures Begin\n"
+            "• 15 Jun          : PG and First Year Lectures Begin\n"
+            "• 15–30 Jun       : Certificate Course Registration (Term I)\n"
+            "• 18–21 Aug       : Unit Test (Term I)\n"
+            "• 14–18 Sep       : Ganapati Vacation\n"
+            "• 28–30 Sep       : Antarang\n"
+            "• 30 Sep          : Lectures End\n"
+            "• 15–24 Oct       : Semester Exam (Term I)\n"
+            "• 02–14 Nov       : Diwali Vacation\n\n"
+            "TERM II (Nov 2026 – Jun 2027):\n"
+            "• 16 Nov          : Lectures Begin (Term II)\n"
+            "• 25 Nov          : Result Declaration (Term I)\n"
             "• 02–10 Dec       : Certificate Course Registration (Term II)\n"
-            "• 10 Dec – 20 Jan : ATKT Form Filling (Even Sems)\n"
+            "• 10 Dec – 20 Jan : ATKT Form Filling\n"
+            "• 18–20 Dec       : Chakravyuha\n"
             "• 26 Dec – 01 Jan : Winter Vacation\n"
-            "• 28–31 Jan       : Unit Test I (Even Sems)\n"
-            "• 09–12 Feb       : Additional Unit Test (Even Sems)\n"
-            "• 02–18 Mar       : ATKT Exam (UG & PG)\n"
-            "• 07 Mar          : Lectures End (SY & TY)\n"
-            "• 21 Mar – 04 Apr : Semester Exam (II, IV, VI)\n"
-            "• 20 Apr          : Result Declaration\n"
-            "• 23 Apr – 02 Jun : Summer Vacation"
+            "• 28–31 Jan       : Unit Test (Term II)\n"
+            "• 06 Feb          : Annual Day\n"
+            "• 24 Feb – 12 Mar : ATKT Exam (UG & PG)\n"
+            "• 07 Mar          : Lectures End (Term II)\n"
+            "• 21 Mar – 04 Apr : Semester Exam (Term II)\n"
+            "• 20 Apr          : Result Declaration (Term II)\n"
+            "• 02 May – 07 Jun : Summer Vacation"
         )
     },
 
@@ -1700,11 +1314,11 @@ KNOWLEDGE_BASE = {
         ],
         "keywords": ["holiday", "vacation", "break", "ganapati", "diwali"],
         "response": (
-            "Official Holidays & Vacations (2025-26)\n\n"
-            "• Ganapati Vacation : 27–31 Aug 2025  (5 days)\n"
-            "• Diwali Vacation   : 20 Oct – 05 Nov 2025  (16 days)\n"
-            "• Winter Vacation   : 26 Dec 2025 – 01 Jan 2026  (7 days)\n"
-            "• Summer Vacation   : 23 Apr – 02 Jun 2026  (~6 weeks)\n\n"
+            "Official Holidays & Vacations (2026-27)\n\n"
+            "• Ganapati Vacation : 14–18 Sep 2026  (5 days)\n"
+            "• Diwali Vacation   : 02–14 Nov 2026  (13 days)\n"
+            "• Winter Vacation   : 26 Dec 2026 – 01 Jan 2027  (7 days)\n"
+            "• Summer Vacation   : 02 May – 07 Jun 2027  (37 days)\n\n"
             "Additional public holidays as per Government of Maharashtra.\n"
             "Check the college notice board for exact holiday declarations."
         )
@@ -1717,26 +1331,11 @@ KNOWLEDGE_BASE = {
             "fee structure", "fees for bscit", "fees for bcom", "fees for bms",
             "fees for baf", "fees for bca", "college fees",
             "how much is the fee", "how to pay fees",
-            "fee payment", "scholarship", "tuition fee",
+            "fee payment", "scholarship", "tuition fee", "bsc it fees", "bca fees", "fees for bba", "fees for bbi",
+            "fees for bfm", "fees for bmm", "fees for data science", "fees for ai", "fees 2026",
         ],
         "keywords": ["fee", "fees", "tuition", "scholarship", "challan", "payment"],
-        "response": (
-            "Fees & Payments — KES' Shroff College\n\n"
-            "FEE PAYMENT:\n"
-            "• Portal  : College website → Student Login → Fee Portal\n"
-            "• Mode    : Online (preferred) or challan at accounts office\n"
-            "• Late fee: Rs 50 per day after due date\n\n"
-            "SCHOLARSHIPS & CONCESSIONS:\n"
-            "• Apply in the first month of academic year\n"
-            "• Government scholarships (SC/ST/OBC/EBC) available\n"
-            "• Merit scholarships for top academic performers\n"
-            "• Minority scholarships available\n\n"
-            "FEE STRUCTURE:\n"
-            "• Fee varies by course and is set by University of Mumbai\n"
-            "• Exact fee chart available at college admin office\n"
-            "• Contact: 022-41914500 | office@kessc.edu.in\n\n"
-            "Fee receipts: Visit the accounts office in person."
-        )
+        "response": all_fees(),
     },
 
     # ─── FACILITIES ──────────────────────────────────────────────────────────
@@ -1746,13 +1345,13 @@ KNOWLEDGE_BASE = {
             "college facilities", "labs in college", "library facilities",
             "canteen", "sports", "gym", "wifi campus",
             "computer lab", "auditorium", "seminar hall",
-            "what facilities does kes have",
+            "what facilities does the college have",
         ],
         "keywords": ["facilities", "lab", "canteen", "sports", "wifi", "hostel"],
         "response": (
-            "Facilities — KES' Shroff College\n\n"
+            "Facilities\n\n"
             "ACADEMIC:\n"
-            "• State-of-the-art Computer Labs (IT & BCA departments)\n"
+            "• Computer labs (IT and BCA departments)\n"
             "• Central Library with e-resources & online journals\n"
             "• Seminar Halls & Auditorium\n"
             "• Language Lab\n\n"
@@ -1779,7 +1378,7 @@ KNOWLEDGE_BASE = {
         ],
         "keywords": ["library", "book", "borrow", "journals", "opac"],
         "response": (
-            "Library — KES' Shroff College\n\n"
+            "Library\n\n"
             "• Timings         : 9:00 AM – 6:00 PM  (Monday to Saturday)\n"
             "• Books allowed   : 2 books at a time\n"
             "• Loan period     : 7 days per book\n"
@@ -1797,13 +1396,13 @@ KNOWLEDGE_BASE = {
         "phrases": [
             "placement cell", "campus placement", "job placement",
             "companies visiting", "placement record", "internship",
-            "job opportunities", "placement in kes college",
-            "how is placement in kes",
+            "job opportunities", "placement in the college",
+            "how is placement at the college",
         ],
         "keywords": ["placement", "job", "recruit", "campus", "internship"],
         "response": (
-            "Training & Placement — KES' Shroff College\n\n"
-            "• Active Training & Placement Cell on campus\n"
+            "Training & Placement\n\n"
+            "• Training & Placement Cell on campus\n"
             "• Campus recruitment drives organized every year\n\n"
             "SECTORS THAT RECRUIT:\n"
             "• IT & Software companies  (for B.Sc. IT, BCA)\n"
@@ -1830,8 +1429,8 @@ KNOWLEDGE_BASE = {
         ],
         "keywords": ["project", "ojt"],
         "response": (
-            "Project & OJT Guidelines — B.Sc. IT\n\n"
-            "SEMESTER V — Field Project (25UBIT509):\n"
+            "Project & OJT Guidelines: B.Sc. IT\n\n"
+            "SEMESTER V: Field Project:\n"
             "• Type          : CEP / Field Project\n"
             "• Credits       : 2\n"
             "• Group size    : 2–3 students\n"
@@ -1839,7 +1438,7 @@ KNOWLEDGE_BASE = {
             "• Mid-review    : Week 10 of Sem V\n"
             "• Final viva    : End of Semester V\n"
             "• Marks         : 100  (50 internal + 50 external)\n\n"
-            "SEMESTER VI — On Job Training (OJT):\n"
+            "SEMESTER VI: On Job Training (OJT):\n"
             "• Type          : Industry internship or live in-house project\n"
             "• Credits       : 4\n"
             "• Submission    : OJT report + presentation\n"
@@ -1853,19 +1452,14 @@ KNOWLEDGE_BASE = {
     "contact": {
         "phrases": [
             "college contact", "college phone number", "college email",
-            "college address", "how to contact kes college",
+            "college address", "how to contact the college",
             "principal contact", "office contact",
         ],
         "keywords": ["contact", "phone", "email", "address", "principal"],
         "response": (
-            "Contact — KES' Shroff College\n\n"
-            "• Address : Bhulabhai Desai Road, Kandivali (W), Mumbai – 400067\n"
-            "• Phone   : 022-41914500\n"
-            "• Email   : principal@kessc.edu.in\n"
-            "            office@kessc.edu.in\n"
-            "• Website : kessc.edu.in\n\n"
-            "Office hours: Monday to Saturday, 9:00 AM – 5:00 PM\n\n"
-            "For specific departments, visit the college website."
+            "Contact\n\n"
+            "Contact details are not listed here. Please ask the college office directly.\n\n"
+            "Office hours: Monday to Saturday, 9:00 AM – 5:00 PM"
         )
     },
 
@@ -1876,7 +1470,7 @@ KNOWLEDGE_BASE = {
                     "good evening", "hii", "helo", "hai"],
         "keywords": [],
         "response": (
-            "Hello! I'm KES AcadBot, the official AI assistant for KES' Shroff College.\n\n"
+            "Hi, I'm AcadBot, an information assistant for your college.\n\n"
             "I can help you with information about:\n"
             "• All Courses  : B.Sc. IT, BCA, B.Com, BAF, BBI, BFM, BMS, BBA, BMM, M.Com\n"
             "• Admissions   : Process, eligibility, important dates\n"
@@ -1889,7 +1483,7 @@ KNOWLEDGE_BASE = {
     "thanks": {
         "phrases": ["thank you", "thanks", "thank u", "thx", "ty", "helpful", "great"],
         "keywords": ["thank", "helpful", "awesome"],
-        "response": "You're welcome! Feel free to ask anything anytime."
+        "response": "You're welcome."
     },
 
     # ─── BCA OVERVIEW ────────────────────────────────────────────────────────
@@ -1903,10 +1497,10 @@ KNOWLEDGE_BASE = {
         ],
         "keywords": ["bca"],
         "response": (
-            "BCA — Bachelor of Computer Applications\n\n"
-            "Duration   : 3 years (6 semesters)\n"
-            "Eligibility: HSC pass with Mathematics or Statistics\n"
-            "Affiliation: University of Mumbai\n\n"
+            "BCA: Bachelor of Computer Applications\n\n"
+            "Duration   : 4 years (8 semesters, Honours)\n"
+            "Eligibility: HSC with Mathematics and Statistics; min 50% (open) or 45% (reserved)\n"
+            "\n"
             "FOCUS AREAS:\n"
             "• Programming (C, C++, Java, Python)\n"
             "• Data Structures & Algorithms\n"
@@ -1922,7 +1516,7 @@ KNOWLEDGE_BASE = {
             "• Network / System Administrator\n"
             "• IT Support Specialist\n"
             "• Higher studies: MCA, M.Sc. IT, MBA Tech\n\n"
-            "Ask me about BCA semester-wise subjects for full details!"
+            "Ask for a specific semester, for example 'BCA Sem 3 subjects'."
         )
     },
 
@@ -1935,8 +1529,8 @@ KNOWLEDGE_BASE = {
         ],
         "keywords": ["figma", "ui", "ux", "design"],
         "response": (
-            "Figma (25UBIT508)\n\n"
-            "Type: Vocational / Skill Enhancement | Credits: 2 | Marks: 100\n\n"
+            "Figma\n\n"
+            "Type: Vocational / Skill Enhancement | Semester V\n\n"
             "Topics:\n"
             "• UI/UX design fundamentals\n"
             "• Wireframing and prototyping\n"
@@ -1955,14 +1549,14 @@ KNOWLEDGE_BASE = {
         ],
         "keywords": ["rxjs", "functional"],
         "response": (
-            "Functional & Reactive Programming (25UBIT506)\n\n"
-            "Type: Elective | Credits: 4 | Marks: 150\n\n"
+            "Functional & Reactive Programming\n\n"
+            "Type: Elective | Semester V\n\n"
             "Units:\n"
-            "1. Fundamentals of FP — pure functions, immutability, recursion\n"
-            "2. FP in JavaScript/Kotlin — map, filter, reduce, closures\n"
-            "3. Advanced FP — monads, functors, lazy evaluation, Redux\n"
-            "4. Reactive Programming — RxJS/RxJava, Observables\n"
-            "5. Reactive Systems — Spring WebFlux, real-time dashboards\n\n"
+            "1. Fundamentals of FP: pure functions, immutability, recursion\n"
+            "2. FP in JavaScript/Kotlin: map, filter, reduce, closures\n"
+            "3. Advanced FP: monads, functors, lazy evaluation, Redux\n"
+            "4. Reactive Programming: RxJS/RxJava, Observables\n"
+            "5. Reactive Systems: Spring WebFlux, real-time dashboards\n\n"
             "Practicals: RxJS Observables, real-time search, Spring WebFlux"
         )
     },
@@ -1974,11 +1568,11 @@ KNOWLEDGE_BASE = {
         ],
         "keywords": ["nosql"],
         "response": (
-            "Advanced Database Programming (25UBIT507)\n\n"
-            "Type: Elective | Credits: 4 | Marks: 150\n\n"
+            "Advanced Database Programming\n\n"
+            "Type: Elective | Semester V\n\n"
             "Topics:\n"
-            "• Advanced SQL — stored procedures, triggers, indexing\n"
-            "• NoSQL with MongoDB — CRUD, aggregation, indexing\n"
+            "• Advanced SQL: stored procedures, triggers, indexing\n"
+            "• NoSQL with MongoDB: CRUD, aggregation, indexing\n"
             "• Database transactions and concurrency\n"
             "• Query optimization techniques\n"
             "• Modern database design patterns\n\n"
@@ -1989,10 +1583,14 @@ KNOWLEDGE_BASE = {
     "bye": {
         "phrases": ["bye", "goodbye", "see you", "cya", "later", "good bye"],
         "keywords": ["bye", "quit", "exit"],
-        "response": "Goodbye! Best of luck with your academics. Come back anytime!"
+        "response": "Goodbye."
     },
 
 }  # ── END OF KNOWLEDGE_BASE ─────────────────────────────────────────────────
+
+# Semester-wise syllabus for every programme is generated from curriculum_data.py
+install_curriculum(KNOWLEDGE_BASE)
+KNOWLEDGE_BASE["academic_calendar"]["response"] = calendar_answer()   # built from calendar_data.py
 
 
 # =============================================================================
@@ -2002,6 +1600,7 @@ KNOWLEDGE_BASE = {
 # =============================================================================
 
 SYNONYMS = {
+    "ds": "data science",
     # ── General academic terms ────────────────────────────────────────────────
     "sem":              "semester",
     "course":           "subjects",
@@ -2165,6 +1764,17 @@ def levenshtein(s1: str, s2: str) -> int:
     return dp[n]
 
 
+@lru_cache(maxsize=None)
+def normalise(text: str) -> str:
+    """Preprocess + synonym-expand a phrase or keyword once; the knowledge base is static."""
+    return apply_synonyms(preprocess(text))
+
+
+def contains_phrase(text: str, phrase: str) -> bool:
+    """True if `phrase` appears in `text` as whole words ("semester v" must not match "semester viii")."""
+    return f" {phrase} " in f" {text} "
+
+
 def fuzzy_sim(a: str, b: str) -> float:
     """Return 0–1 similarity. Returns 0 if below 80% threshold."""
     if a == b:
@@ -2188,6 +1798,10 @@ def phrase_in_text(phrase_tokens: list, text_tokens: list) -> float:
     return matched / len(phrase_tokens)
 
 
+MAX_QUERY_WORDS  = 40     # words of a question used for typo-tolerant matching
+MAX_MESSAGE_CHARS = 500   # longest question accepted by /chat
+
+
 def get_intent(user_input: str) -> str | None:
     """
     Score every intent and return the best match.
@@ -2199,8 +1813,10 @@ def get_intent(user_input: str) -> str | None:
       Fuzzy keyword match  →  1.5 × similarity
     """
     processed  = preprocess(user_input)
+    if re.search(r"\b(it|bsc|bca|bms|bcom|syllabus|subjects?|fees?|exams?)\b", processed):
+        processed = re.sub(r"\bty\b", "third year", processed)
     expanded   = apply_synonyms(processed)
-    text_toks  = expanded.split()
+    text_toks  = expanded.split()[:MAX_QUERY_WORDS]   # long input stays fast
 
     best_intent = None
     best_score  = 0.0
@@ -2209,9 +1825,9 @@ def get_intent(user_input: str) -> str | None:
         score = 0.0
 
         for phrase in data.get("phrases", []):
-            p = apply_synonyms(preprocess(phrase))
+            p = normalise(phrase)
 
-            if p in expanded:                          # exact phrase
+            if contains_phrase(expanded, p):           # exact phrase
                 score += 10 * len(p.split())
                 continue
 
@@ -2221,8 +1837,14 @@ def get_intent(user_input: str) -> str | None:
                 if ratio >= 0.85:
                     score += 8 * ratio * len(pt)
 
+        # Extra wordings that only need exact matching (no typo tolerance): cheap to check
+        for phrase in data.get("exact_phrases", []):
+            p = normalise(phrase)
+            if contains_phrase(expanded, p):
+                score += 10 * len(p.split())
+
         for kw in data.get("keywords", []):
-            k = apply_synonyms(preprocess(kw))
+            k = normalise(kw)
 
             if re.search(r"\b" + re.escape(k) + r"\b", expanded):  # exact kw
                 score += 2 * len(k.split())
@@ -2241,69 +1863,177 @@ def get_intent(user_input: str) -> str | None:
 
 
 INVALID_RESPONSE = (
-    "I couldn't understand your query.\n\n"
-    "Try asking things like:\n"
-    "• What are B.Com subjects?\n"
-    "• Tell me about BMS course\n"
-    "• What is BAF course?\n"
-    "• Sem 6 B.Sc. IT subjects\n"
+    "I don't have an answer for that yet. Please visit the college office for help.\n\n"
+    "You can also ask me:\n"
     "• When are the exams?\n"
     "• Admission process\n"
     "• College fees\n"
+    "• Sem 6 B.Sc. IT subjects\n"
     "• Library timings\n\n"
-    "Or type 'all courses' to see everything KES Shroff College offers."
+    "Or type 'all courses' to see everything the college offers."
 )
 
 
 def get_response(user_input: str) -> tuple:
     """
-    Returns (reply_text, intent_name, source)
-    source is always 'predefined' since we use no external API.
+    Returns (reply_text, intent_name).
     """
+    # "TY IT syllabus" names a year, not a semester: show both of that year's semesters
+    words = preprocess(user_input)
+    years = years_in(user_input)
+    if (len(years) == 1 and "sem" not in words and re.search(r"\b(it|bscit)\b", words)
+            and re.search(r"\b(syllabus|subjects?)\b", words)):
+        first = years[0] * 2 + 1
+        both = [KNOWLEDGE_BASE[f"bscit_sem{n}"]["response"] for n in (first, first + 1)]
+        return "\n\n".join(both), f"bscit_sem{first}"
+
     intent = get_intent(user_input)
 
-    if intent:
-        return KNOWLEDGE_BASE[intent]["response"], intent, "predefined"
+    # A fee question naming a programme gets that programme's figures, not its course overview
+    lowered = user_input.lower()
+    if (programmes_in(user_input) and re.search(r"\b(fees?|tuition)\b", lowered)
+            and not re.search(r"\b(exam|atkt|revaluation|late|form)\b", lowered)):
+        intent = "fees"
+    if intent == "fees":
+        return fees_answer(user_input), intent
 
-    return INVALID_RESPONSE, "invalid", "predefined"
+    if intent:
+        return KNOWLEDGE_BASE[intent]["response"], intent
+
+    return INVALID_RESPONSE, "invalid"
 
 
 # =============================================================================
 #  SECTION 4 — STORAGE HELPERS
 #  Simple JSON file read/write. Easy to swap for a database later.
-# =============================================================================
-
-def read_json(path: str, default):
-    try:
-        if os.path.exists(path):
-            with open(path) as f:
-                return json.load(f)
-    except Exception:
-        pass
-    return default
-
-
-def write_json(path: str, data) -> None:
-    with open(path, "w") as f:
-        json.dump(data, f, indent=2)
-
-
-def load_history() -> dict:
-    return read_json(HIST_FILE, {})
-
-
-def load_stats() -> dict:
-    defaults = {
-        "total_messages": 0,
-        "matched":        0,
-        "unmatched":      0,
-        "intent_counts":  {},
-        "daily_counts":   {},
-        "first_use":      None,
-        "unique_users":   [],
-        "user_messages":  [],
+def kb_stats() -> dict:
+    """Counts describing the knowledge base: shown in the UI so copy never goes stale."""
+    return {
+        "topics":   len(KNOWLEDGE_BASE),
+        "phrases":  sum(len(v["phrases"]) + len(v.get("exact_phrases", [])) for v in KNOWLEDGE_BASE.values()),
+        "synonyms": len(SYNONYMS),
     }
-    return read_json(STATS_FILE, defaults)
+
+
+# Static files are served with versioned URLs (?v=<content hash>), so browsers can cache them for a year
+# and still pick up changes immediately.
+app.config["SEND_FILE_MAX_AGE_DEFAULT"] = 86400
+
+
+_ASSET_VERSIONS: dict = {}   # filename -> (mtime, content hash)
+
+
+def asset(filename: str) -> str:
+    """URL for a static file, versioned by a hash of its content so browsers never keep a stale copy."""
+    path = os.path.join(app.static_folder, filename)
+    try:
+        mtime = os.path.getmtime(path)
+        cached = _ASSET_VERSIONS.get(filename)
+        if not cached or cached[0] != mtime:
+            with open(path, "rb") as f:
+                cached = (mtime, hashlib.md5(f.read()).hexdigest()[:10])
+            _ASSET_VERSIONS[filename] = cached
+        version = cached[1]
+    except OSError:
+        version = "0"
+    return url_for("static", filename=filename, v=version)
+
+
+@app.context_processor
+def inject_site_context():
+    """Variables available in every template."""
+    return {"year": clock.now().year, "kb": kb_stats(), "asset": asset}
+
+
+# ── Response headers and compression ─────────────────────────────────────────────
+_API_PREFIXES = ("/api/", "/chat", "/history", "/feedback", "/clear")
+_COMPRESSIBLE = {"text/html", "text/css", "text/javascript", "application/javascript",
+                 "application/json", "image/svg+xml", "text/plain"}
+
+
+@app.after_request
+def optimise_response(response):
+    headers = response.headers
+    headers.setdefault("X-Content-Type-Options", "nosniff")
+    headers.setdefault("X-Frame-Options", "SAMEORIGIN")
+    headers.setdefault("Referrer-Policy", "strict-origin-when-cross-origin")
+
+    # Caching: API responses are never cached, pages always revalidate,
+    # versioned static files are cached for a year.
+    if request.path.startswith(_API_PREFIXES):
+        headers["Cache-Control"] = "no-store"
+    elif request.endpoint == "static" and request.args.get("v"):
+        headers["Cache-Control"] = "public, max-age=31536000, immutable"
+    elif response.mimetype == "text/html":
+        headers["Cache-Control"] = "no-cache"
+
+    # gzip text responses (HTML, CSS, JS, JSON, SVG) when the browser accepts it
+    if (response.status_code == 200 and response.mimetype in _COMPRESSIBLE
+            and "gzip" in request.headers.get("Accept-Encoding", "")
+            and "Content-Encoding" not in headers and request.method != "HEAD"):
+        response.direct_passthrough = False
+        body = response.get_data()
+        if len(body) > 500:
+            etag, weak = response.get_etag()
+            response.set_data(gzip.compress(body, compresslevel=6))
+            headers["Content-Encoding"] = "gzip"
+            headers.add("Vary", "Accept-Encoding")
+            if etag:
+                response.set_etag(etag, weak=True)
+    return response
+
+
+# ── Error pages ──────────────────────────────────────────────────────────────────
+_ERROR_TEXT = {
+    400: ("Bad request", "The request couldn't be understood. Go back to the home page and try again."),
+    415: ("Unsupported request", "This address expects JSON. Go back to the home page and try again."),
+    404: ("Page not found", "The page you asked for doesn't exist or has moved. Check the address, or start from the home page."),
+    405: ("That action isn't available", "This address doesn't accept that kind of request. Go back to the home page and try again."),
+    500: ("Something went wrong", "The server hit a problem while loading this page. Try again in a moment."),
+}
+
+
+def _wants_json() -> bool:
+    return (request.path.startswith(_API_PREFIXES) or request.is_json
+            or request.accept_mimetypes.best == "application/json")
+
+
+@app.errorhandler(HTTPException)
+def handle_http_error(error):
+    code = error.code or 500
+    title, message = _ERROR_TEXT.get(code, (error.name, error.description or "Please try again."))
+    if _wants_json():
+        return jsonify({"error": title}), code
+    return render_template("error.html", code=code, title=title, message=message), code
+
+
+@app.errorhandler(Exception)
+def handle_unexpected_error(error):
+    if app.debug:
+        raise error                      # show the interactive debugger while developing
+    app.logger.exception("Unhandled error on %s", request.path)
+    title, message = _ERROR_TEXT[500]
+    if _wants_json():
+        return jsonify({"error": title}), 500
+    return render_template("error.html", code=500, title=title, message=message), 500
+
+
+# ── Files browsers and crawlers request automatically ────────────────────────────
+@app.route("/favicon.ico")
+def favicon():
+    return send_from_directory(app.static_folder, "favicon.ico", max_age=86400)
+
+
+@app.route("/apple-touch-icon.png")
+def apple_touch_icon():
+    return send_from_directory(app.static_folder, "apple-touch-icon.png", max_age=86400)
+
+
+@app.route("/robots.txt")
+def robots():
+    rules = ["User-agent: *", "Allow: /", "Disallow: /analytics", "Disallow: /api/",
+             "Disallow: /chat", "Disallow: /history", "Disallow: /feedback", "Disallow: /clear"]
+    return Response("\n".join(rules) + "\n", mimetype="text/plain")
 
 
 # =============================================================================
@@ -2314,121 +2044,113 @@ def load_stats() -> dict:
 def index():
     if "session_id" not in session:
         session["session_id"] = str(uuid.uuid4())
-    return render_template("index.html")
+    return render_template("index.html", upcoming=upcoming(clock.now().date()), programme_groups=programme_groups())
 
 
 @app.route("/analytics")
 def analytics_page():
-    return render_template("analytics.html")
+    return render_template("analytics.html", data_url="/api/analytics")
 
 
 @app.route("/chat", methods=["POST"])
 def chat():
     """Receive a user message, return bot reply + update history & stats."""
-    data     = request.get_json()
-    user_msg = data.get("message", "").strip()
-    if not user_msg:
+    data     = request.get_json(silent=True)
+    user_msg = data.get("message") if isinstance(data, dict) else None
+    if not isinstance(user_msg, str) or not user_msg.strip():
         return jsonify({"error": "Empty message"}), 400
+    user_msg = user_msg.strip()[:MAX_MESSAGE_CHARS]
 
-    sid   = session.get("session_id", str(uuid.uuid4()))
-    ts    = datetime.now().strftime("%I:%M %p")
-    today = datetime.now().strftime("%Y-%m-%d")
+    # Remember the session even if /chat is called before the home page was opened
+    sid = session.get("session_id")
+    if not sid:
+        sid = session["session_id"] = str(uuid.uuid4())
+    ts    = clock.now().strftime("%I:%M %p")
+    today = clock.now().strftime("%Y-%m-%d")
 
-    # — Save user message to history —
-    history = load_history()
-    history.setdefault(sid, [])
-    history[sid].append({"role": "user", "message": user_msg, "time": ts})
+    reply, intent = get_response(user_msg)
+    try:
+        storage.add_exchange(sid, user_msg, reply, intent, ts, today)
+    except (storage.Error, OSError):  # still answer the student if saving fails
+        app.logger.exception("Could not save the conversation")
 
-    # — Get bot reply —
-    reply, intent, source = get_response(user_msg)
-    history[sid].append({"role": "bot", "message": reply,
-                          "intent": intent, "source": source, "time": ts})
-    write_json(HIST_FILE, history)
-
-    # — Update analytics stats —
-    stats = load_stats()
-    stats["first_use"] = stats["first_use"] or today
-    stats["total_messages"] += 1
-
-    if sid not in stats["unique_users"]:
-        stats["unique_users"].append(sid)
-
-    stats["user_messages"].append(user_msg)
-    if len(stats["user_messages"]) > 500:
-        stats["user_messages"] = stats["user_messages"][-500:]
-
-    if intent != "invalid":
-        stats["matched"] += 1
-        stats["intent_counts"][intent] = stats["intent_counts"].get(intent, 0) + 1
-    else:
-        stats["unmatched"] += 1
-
-    stats["daily_counts"][today] = stats["daily_counts"].get(today, 0) + 1
-    write_json(STATS_FILE, stats)
-
-    return jsonify({"reply": reply, "intent": intent, "source": source, "time": ts})
+    return jsonify({"reply": reply, "intent": intent, "time": ts})
 
 
 @app.route("/history")
 def get_history():
     sid = session.get("session_id", "")
-    return jsonify({"history": load_history().get(sid, [])})
+    return jsonify({"history": storage.history(sid)})
 
 
 @app.route("/clear", methods=["POST"])
 def clear_history():
-    sid     = session.get("session_id", "")
-    history = load_history()
-    history[sid] = []
-    write_json(HIST_FILE, history)
+    storage.clear(session.get("session_id", ""))
     return jsonify({"status": "cleared"})
+
+
+@app.route("/feedback", methods=["POST"])
+def feedback():
+    """Record a helpful / not-helpful vote on an answer."""
+    data   = request.get_json(silent=True)
+    if not isinstance(data, dict):
+        return jsonify({"error": "Invalid feedback"}), 400
+    vote   = data.get("vote")
+    intent = data.get("intent", "")
+    if vote not in ("up", "down") or not isinstance(intent, str) or intent not in KNOWLEDGE_BASE:
+        return jsonify({"error": "Invalid feedback"}), 400
+
+    storage.add_feedback(vote, intent, str(data.get("question", ""))[:300],
+                         clock.now().strftime("%Y-%m-%d"))
+    return jsonify({"status": "ok"})
+
+
+@app.errorhandler(storage.Error)
+def database_unavailable(error):
+    app.logger.error("Database error: %s", error)
+    return jsonify({"error": "Saved data is unavailable right now."}), 503
 
 
 @app.route("/api/analytics")
 def api_analytics():
-    """Return all analytics data as JSON for the analytics dashboard."""
-    stats = load_stats()
-    hist  = load_history()
+    """Public figures only: no text that anyone typed."""
+    return jsonify(analytics_report())
 
-    total    = stats["total_messages"]
-    matched  = stats["matched"]
-    unmatched= stats["unmatched"]
-    accuracy = round(matched / total * 100, 1) if total else 0
 
-    # Top 10 intents by usage
-    top_intents = sorted(
-        stats["intent_counts"].items(),
-        key=lambda x: x[1], reverse=True
-    )[:10]
+def analytics_report():
+    """Analytics as a dict. Contains no text that anyone typed, because the page is public."""
+    data = storage.analytics_rows()
+    totals = data["totals"]
+    total, matched = totals["total"], totals["matched"]
+    days = [(clock.now() - timedelta(days=i)).strftime("%Y-%m-%d") for i in range(6, -1, -1)]
 
-    # Daily message counts for last 7 days
-    daily = [
-        {
-            "date":  (datetime.now() - timedelta(days=i)).strftime("%Y-%m-%d"),
-            "count": stats["daily_counts"].get(
-                        (datetime.now() - timedelta(days=i)).strftime("%Y-%m-%d"), 0)
-        }
-        for i in range(6, -1, -1)
-    ]
+    def common(questions, limit):
+        return Counter(q.lower().strip() for q in questions if q.strip()).most_common(limit)
 
-    # Most asked raw questions (top 10)
-    raw_msgs   = stats.get("user_messages", [])
-    most_asked = Counter(m.lower().strip() for m in raw_msgs if m.strip()).most_common(10)
+    votes = [dict(r) for r in data["votes"]]
+    by_topic = sorted((v for v in votes if v["down"]), key=lambda v: (v["down"], -v["up"]), reverse=True)
 
-    return jsonify({
+    report = {
+        "unmatched_questions":  common(reversed(data["missed"]), 20),
+        "unmatched_recorded":   len(data["missed"]),
+        "feedback":             {k: sum(v[k] for v in votes) for k in ("up", "down")},
+        "feedback_topics":      by_topic[:10],
+        "feedback_recent_down": [dict(r) for r in data["down"]],
         "total_messages": total,
         "matched":        matched,
-        "unmatched":      unmatched,
-        "accuracy":       accuracy,
-        "top_intents":    top_intents,
-        "daily":          daily,
-        "sessions":       len(hist),
-        "unique_users":   len(stats.get("unique_users", [])),
-        "most_asked":     most_asked,
-        "first_use":      stats.get("first_use", "N/A"),
-        "gemini_count":   0,   # no Gemini used — pure KB
-        "total_intents":  len(KNOWLEDGE_BASE),
-    })
+        "unmatched":      total - matched,
+        "accuracy":       round(matched / total * 100, 1) if total else 0,
+        "top_intents":    [list(r) for r in data["intents"]],
+        "daily":          [{"date": d, "count": data["daily"].get(d, 0)} for d in days],
+        "sessions":       totals["users"],
+        "unique_users":   totals["users"],
+        "most_asked":     common(reversed(data["recent"]), 10),
+        "first_use":      totals["first_use"],
+        "kb":             kb_stats(),
+    }
+    for key in ("unmatched_questions", "feedback_recent_down", "most_asked"):
+        del report[key]
+    return report
 
 
 # =============================================================================
@@ -2436,4 +2158,5 @@ def api_analytics():
 # =============================================================================
 
 if __name__ == "__main__":
-    app.run(debug=True, port=5000)
+    # Debug mode is opt-in: FLASK_DEBUG=1 python app.py
+    app.run(debug=os.environ.get("FLASK_DEBUG") == "1", port=5000)

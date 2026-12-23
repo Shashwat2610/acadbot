@@ -1,383 +1,280 @@
 /**
- * analytics.js — Entry point for analytics.html
- * Fetches live data from /api/analytics and renders the dashboard.
+ * analytics.js — entry point for the analytics page.
+ * Fetches the analytics figures and renders the report. Refreshes every 30 s without blanking the page.
  */
+import { initSite } from './site.js';
 
-import { initTheme, toggleTheme } from './theme.js';
+initSite();
 
-// ── INIT ──────────────────────────────────────────────────────────────────────
+const content = document.getElementById('content');
+const updated = document.getElementById('lastUpdated');
+const refreshBtn = document.getElementById('refreshBtn');
+let hasRendered = false;
 
-initTheme();
-
-window.toggleTheme = toggleTheme;
-window.load = load;
-window.clearCache = clearCache;
-
-// Auto-refresh every 30 s
-load();
-setInterval(load, 30_000);
-
-// ── DATA FETCH ────────────────────────────────────────────────────────────────
+// ── Data ────────────────────────────────────────────────────────────────────
 
 async function load() {
-  setContent('<div class="loading"><div class="spinner"></div>Refreshing…</div>');
-
+  refreshBtn.disabled = true;
   try {
-    const response = await fetch('/api/analytics');
+    const response = await fetch(document.getElementById('analyticsSource').dataset.url);
+    if (!response.ok) throw new Error(`HTTP ${response.status}`);
     const data = await response.json();
-
-    document.getElementById('lastUpdated').textContent =
-      'Last updated: ' +
-      new Date().toLocaleTimeString([], { hour: '2-digit', minute: '2-digit', second: '2-digit' });
-
-    render(data);
+    content.innerHTML = render(data);
+    hasRendered = true;
+    updated.textContent = `Updated ${new Date().toLocaleTimeString([], { hour: '2-digit', minute: '2-digit', second: '2-digit' })}`;
   } catch {
-    setContent(
-      '<div class="loading">⚠️ Could not load analytics. Make sure Flask server is running on port 5000.</div>'
-    );
+    if (hasRendered) {
+      updated.textContent = "Couldn't refresh. Showing the last data received.";
+    } else {
+      updated.textContent = '';
+      content.innerHTML =
+        '<p class="state-msg">Couldn\'t load the figures. Check that the server is running, then press Refresh.</p>';
+    }
+  } finally {
+    refreshBtn.disabled = false;
   }
 }
 
-function setContent(html) {
-  document.getElementById('content').innerHTML = html;
-}
+refreshBtn.addEventListener('click', load);
+setInterval(() => { if (!document.hidden) load(); }, 30_000);
+load();
 
-// ── RENDER ────────────────────────────────────────────────────────────────────
+// ── Helpers ─────────────────────────────────────────────────────────────────
 
-function render(d) {
-  const {
-    accuracy: acc = 0,
-    total_messages: total = 0,
-    matched = 0,
-    unmatched = 0,
-    top_intents: topIntents = [],
-    daily = [],
-    sessions = 0,
-    unique_users: uniqueUsers = 0,
-    most_asked: mostAsked = [],
-    gemini_count: geminiCount = 0,
-    cached_pages: cachedPages = 0,
-    cache_list: cacheList = [],
-    first_use: firstUse = 'N/A',
-  } = d;
-
-  // Accuracy ring maths
-  const circumference = 2 * Math.PI * 48;
-  const ringOffset    = circumference - (acc / 100) * circumference;
-  const ringColor     = acc >= 80 ? '#10b981' : acc >= 60 ? '#f5a623' : '#ef4444';
-  const accLabel      = acc >= 80 ? 'Excellent'  : acc >= 60 ? 'Good' : 'Needs Improvement';
-
-  const maxDay = Math.max(...daily.map((x) => x.count), 1);
-  const maxIntent = topIntents.length > 0 ? topIntents[0][1] : 1;
-  const maxMAQ    = mostAsked.length  > 0 ? mostAsked[0][1]  : 1;
-
-  setContent(`
-    ${renderKPIs({ acc, accLabel, total, matched, unmatched, uniqueUsers, sessions, firstUse, geminiCount })}
-    ${renderAccuracyCard({ acc, circumference, ringOffset, ringColor, matched, total, unmatched })}
-    <div class="three-col">
-      ${renderIntentCard(topIntents, maxIntent)}
-      ${renderDailyCard(daily, maxDay)}
-      ${renderMostAskedCard(mostAsked, maxMAQ)}
-    </div>
-    ${renderEvalTable({ acc, matched, unmatched, total, uniqueUsers })}
-    ${renderDeliverables()}
-    <div class="two-col">
-      ${renderTechCard()}
-      ${renderNLPCard()}
-    </div>
-    ${renderCacheCard(cachedPages, cacheList)}
-  `);
-
-  // Animate the SVG ring after paint
-  requestAnimationFrame(() => {
-    const ring = document.getElementById('accRing');
-    if (ring) ring.style.strokeDashoffset = ringOffset.toFixed(1);
-  });
-}
-
-// ── SECTION BUILDERS ─────────────────────────────────────────────────────────
-
-function renderKPIs({ acc, accLabel, total, matched, unmatched, uniqueUsers, sessions, firstUse, geminiCount }) {
-  const cards = [
-    { cls: 'green',  icon: '🎯', value: `${acc}%`,        label: 'NLP Accuracy',    sub: accLabel },
-    { cls: 'amber',  icon: '💬', value: total,             label: 'Total Messages',  sub: 'All sessions combined' },
-    { cls: 'blue',   icon: '✅', value: matched,           label: 'Matched Queries', sub: 'Intent found' },
-    { cls: 'red',    icon: '❌', value: unmatched,         label: 'Unmatched',       sub: 'Invalid input' },
-    { cls: 'purple', icon: '👥', value: uniqueUsers,       label: 'Unique Users',    sub: 'Distinct sessions' },
-    { cls: 'navy',   icon: '🗂️', value: sessions,          label: 'Total Sessions',  sub: `Since: ${firstUse}` },
-    { cls: '',       icon: '✦',  value: renderGeminiValue(geminiCount), label: 'Gemini AI Replies', sub: 'Fallback responses', raw: true },
-  ];
-
-  return `<div class="kpi-grid">${cards.map((c) => `
-    <div class="kpi-card ${c.cls}">
-      <div class="kpi-icon">${c.icon}</div>
-      <div class="kpi-value"${c.raw ? ' style="background:linear-gradient(90deg,#4285f4,#ea4335,#fbbc05,#34a853);-webkit-background-clip:text;-webkit-text-fill-color:transparent;background-clip:text;"' : ''}>${c.raw ? c.value : c.value}</div>
-      <div class="kpi-label">${c.label}</div>
-      <div class="kpi-sub">${c.sub}</div>
-    </div>`).join('')}
-  </div>`;
-}
-
-function renderGeminiValue(count) {
-  return count;
-}
-
-function renderAccuracyCard({ acc, circumference, ringOffset, ringColor, matched, total, unmatched }) {
-  const matchedPct   = total > 0 ? Math.round((matched   / total) * 100) : 0;
-  const unmatchedPct = total > 0 ? Math.round((unmatched / total) * 100) : 0;
-
-  return `
-  <div class="accuracy-card">
-    <h2>🎯 NLP Accuracy Meter</h2>
-    <div class="accuracy-meter">
-      <div class="accuracy-ring-wrap">
-        <svg width="120" height="120" viewBox="0 0 120 120">
-          <circle class="ring-bg" cx="60" cy="60" r="48"/>
-          <circle class="ring-fg" cx="60" cy="60" r="48"
-            id="accRing"
-            stroke="${ringColor}"
-            stroke-dasharray="${circumference.toFixed(1)}"
-            stroke-dashoffset="${circumference.toFixed(1)}"/>
-        </svg>
-        <div class="ring-label">
-          <span class="value">${acc}%</span>
-          <span class="label">Accuracy</span>
-        </div>
-      </div>
-      <div class="accuracy-bars">
-        <div class="acc-bar">
-          <div class="acc-bar-top">
-            <span>Matched Queries</span>
-            <span class="acc-bar-val">${matched} / ${total}</span>
-          </div>
-          <div class="acc-bar-track">
-            <div class="acc-bar-fill green" style="width:${matchedPct}%"></div>
-          </div>
-        </div>
-        <div class="acc-bar">
-          <div class="acc-bar-top">
-            <span>Unmatched / Invalid</span>
-            <span class="acc-bar-val">${unmatched} / ${total}</span>
-          </div>
-          <div class="acc-bar-track">
-            <div class="acc-bar-fill red" style="width:${unmatchedPct}%"></div>
-          </div>
-        </div>
-        <div class="accuracy-note">
-          <p><strong>Formula:</strong> Accuracy = Matched ÷ Total × 100<br/>
-          A query is "matched" when NLP score &gt; 0 (phrase, fuzzy, or keyword hit).<br/>
-          Fuzzy matching at 80%+ similarity handles typos and near-matches.</p>
-        </div>
-      </div>
-    </div>
-  </div>`;
-}
-
-function renderIntentCard(topIntents, maxIntent) {
-  const body = topIntents.length === 0
-    ? '<p style="color:var(--muted);font-size:13px;text-align:center;padding:20px 0">No data yet. Start chatting!</p>'
-    : topIntents.map(([intent, count]) => `
-        <div class="intent-bar">
-          <div class="intent-bar-top">
-            <span class="intent-name">${intent.replace(/_/g, ' ')}</span>
-            <span class="intent-count">${count}</span>
-          </div>
-          <div class="intent-track">
-            <div class="intent-fill" style="width:${Math.round((count / maxIntent) * 100)}%"></div>
-          </div>
-        </div>`).join('');
-
-  return `<div class="card"><h2>🏷️ Top Intent Distribution</h2>${body}</div>`;
-}
-
-function renderDailyCard(daily, maxDay) {
-  const bars = daily.map((day) => {
-    const pct = Math.round((day.count / maxDay) * 100);
-    return `
-      <div class="day-col">
-        <div class="day-count">${day.count}</div>
-        <div class="day-bar-wrap">
-          <div class="day-bar" style="height:${Math.max(pct, 2)}%"></div>
-        </div>
-        <div class="day-label">${day.date.slice(5)}</div>
-      </div>`;
-  }).join('');
-
-  return `
-    <div class="card">
-      <h2>📅 Daily Activity (7 Days)</h2>
-      <div class="daily-chart">${bars}</div>
-    </div>`;
-}
-
-function renderMostAskedCard(mostAsked, maxMAQ) {
-  const body = mostAsked.length === 0
-    ? '<p class="maq-empty">No questions recorded yet. Start chatting! 💬</p>'
-    : mostAsked.map(([q, cnt], i) => `
-        <div class="maq-item">
-          <div class="maq-rank ${i < 3 ? 'top3' : ''}">${i + 1}</div>
-          <div class="maq-question">
-            <div class="maq-text">${escHtml(q)}</div>
-            <div class="maq-count">Asked ${cnt} time${cnt > 1 ? 's' : ''}</div>
-            <div class="maq-bar">
-              <div class="maq-bar-fill" style="width:${Math.round((cnt / maxMAQ) * 100)}%"></div>
-            </div>
-          </div>
-        </div>`).join('');
-
-  return `<div class="card"><h2>🔥 Most Asked Questions</h2>${body}</div>`;
-}
-
-function renderEvalTable({ acc, matched, unmatched, total, uniqueUsers }) {
-  const rows = [
-    ['Intent Classification',   'Phrase-priority NLP scoring (10× weight)',          acc >= 80 ? 'High Accuracy' : 'Moderate', 'pass'],
-    ['Fuzzy Matching',           'Levenshtein distance, 80% threshold',                'Active – handles typos',                 'pass'],
-    ['Synonym Expansion',        '60+ synonym → canonical mappings',                   'Active – 60+ mappings',                  'pass'],
-    ['Response Relevance',       'Exact KB lookup per matched intent',                 'Deterministic',                          'pass'],
-    ['Invalid Input Detection',  'Fallback when NLP score = 0',                       `${unmatched} flagged`,                   'pass'],
-    ['Matched Queries',          'Intent score > 0',                                  `${matched} / ${total}`,                  matched > unmatched || total === 0 ? 'pass' : 'review'],
-    ['Persistent History',       'JSON file on disk, per-session UUID',                'All sessions saved',                     'pass'],
-    ['Unique User Tracking',     'UUID per browser session, stored in analytics.json', `${uniqueUsers} users`,                   'pass'],
-  ];
-
-  return `
-  <div class="eval-wrap">
-    <div class="card" style="margin-bottom:0">
-      <h2>🧪 Response Evaluation Report</h2>
-      <table class="eval-table">
-        <thead>
-          <tr><th>Category</th><th>Method</th><th>Result</th><th>Status</th></tr>
-        </thead>
-        <tbody>
-          ${rows.map(([cat, method, result, status]) => `
-            <tr>
-              <td><strong>${cat}</strong></td>
-              <td style="color:var(--muted);font-size:11.5px">${method}</td>
-              <td>${result}</td>
-              <td><span class="badge ${status}">${status === 'pass' ? '✅ Pass' : '⚠️ Review'}</span></td>
-            </tr>`).join('')}
-        </tbody>
-      </table>
-    </div>
-  </div>`;
-}
-
-function renderDeliverables() {
-  const items = [
-    ['🤖', 'Chatbot User Interface',       'Responsive floating popup with Chat & History tabs, dark mode, typing animation.'],
-    ['🧠', 'NLP Intent Classification',    'Phrase-priority + fuzzy matching + synonym expansion. 25+ intents, 200+ phrase rules.'],
-    ['📚', 'Knowledge Base',               '25 intents — Sem V & VI subjects, exam dates, attendance, fees, OJT, library, academic calendar.'],
-    ['🕐', 'Persistent Chat History',      'JSON storage survives page reload. History tab shows full conversation.'],
-    ['📊', 'Accuracy & Evaluation Report', 'This dashboard — KPIs, accuracy ring, unique users, most asked questions, evaluation table.'],
-    ['🌐', 'Website Integration',          'Landing page: hero, features, how-it-works, topics, footer. Chatbot accessible from every section.'],
-  ];
-
-  return `
-  <div class="deliverables-card">
-    <h2>📋 Project Deliverables Checklist</h2>
-    ${items.map(([icon, name, desc]) => `
-      <div class="deliverable-row">
-        <div class="deliverable-icon">${icon}</div>
-        <div class="deliverable-info">
-          <h4>${name}</h4>
-          <p>${desc}</p>
-          <span class="deliverable-tag">✅ Delivered</span>
-        </div>
-      </div>`).join('')}
-  </div>`;
-}
-
-function renderTechCard() {
-  const rows = [
-    ['Backend',            'Python 3 + Flask'],
-    ['NLP Engine',         'Phrase-priority + Fuzzy + Synonyms'],
-    ['Storage',            'JSON files (data/ directory)'],
-    ['History',            'Per-session UUID, disk-persisted'],
-    ['Frontend',           'HTML5 + CSS3 + ES Modules'],
-    ['Dark Mode',          'CSS variables + localStorage'],
-    ['Typing Animation',   'CSS keyframes + bot status indicator'],
-    ['Analytics API',      '/api/analytics live endpoint'],
-  ];
-  return `<div class="card"><h2>🛠️ Technical Architecture</h2>${tableFromRows(rows)}</div>`;
-}
-
-function renderNLPCard() {
-  const rows = [
-    ['Total Intents',        '25 intents'],
-    ['Phrase Rules',         '200+ multi-word phrases'],
-    ['Synonym Mappings',     '60+ word expansions'],
-    ['Fuzzy Threshold',      '80% similarity (Levenshtein)'],
-    ['Phrase Match Weight',  '10 × word count'],
-    ['Keyword Match Weight', '2 × word count'],
-    ['Fuzzy Phrase Score',   '8 × ratio × word count'],
-    ['Invalid Handling',     'Fallback with 6 suggestions'],
-  ];
-  return `<div class="card"><h2>📐 NLP Model Summary</h2>${tableFromRows(rows)}</div>`;
-}
-
-function tableFromRows(rows) {
-  return `
-  <table style="width:100%;font-size:12.5px;border-collapse:collapse;">
-    ${rows.map(([k, v]) => `
-      <tr style="border-bottom:1px solid var(--border)">
-        <td style="padding:8px 0;font-weight:600;color:var(--muted);width:50%;font-size:11.5px">${k}</td>
-        <td style="padding:8px 0;color:var(--text);font-weight:500">${v}</td>
-      </tr>`).join('')}
-  </table>`;
-}
-
-function renderCacheCard(cachedPages, cacheList) {
-  const table = cacheList.length === 0
-    ? '<p style="color:var(--muted);font-size:13px">No pages cached yet. Ask the bot a question to trigger scraping.</p>'
-    : `<table style="width:100%;font-size:12px;border-collapse:collapse">
-        <tr style="background:var(--navy);color:#fff">
-          <th style="padding:7px 10px;text-align:left;border-radius:6px 0 0 0">Page URL</th>
-          <th style="padding:7px 10px;border-radius:0 6px 0 0">Cached (min ago)</th>
-        </tr>
-        ${cacheList.map((p) => `
-          <tr style="border-bottom:1px solid var(--border)">
-            <td style="padding:7px 10px;color:var(--muted);font-size:11px">${p.url}</td>
-            <td style="padding:7px 10px;text-align:center;color:var(--amber-dim);font-weight:600">${p.age_min}</td>
-          </tr>`).join('')}
-      </table>`;
-
-  return `
-  <div class="card" style="margin-bottom:0">
-    <h2>🌐 Live Website Scrape Cache (kessc.edu.in)</h2>
-    <div style="display:flex;gap:16px;margin-bottom:14px;flex-wrap:wrap">
-      <div style="background:var(--surface2);border:1px solid var(--border);border-radius:9px;padding:12px 18px;text-align:center">
-        <div style="font-family:'Playfair Display',serif;font-size:26px;font-weight:800;color:var(--amber)">${cachedPages}</div>
-        <div style="font-size:11px;color:var(--muted);margin-top:3px">Pages Cached</div>
-      </div>
-      <div style="flex:1;min-width:200px">
-        <p style="font-size:12px;color:var(--muted);line-height:1.65">
-          Pages are scraped live from kessc.edu.in and cached for 1 hour.
-          The bot uses this content as context for Gemini AI answers.
-        </p>
-        <button onclick="clearCache()"
-          style="margin-top:8px;background:rgba(239,68,68,.1);border:1px solid rgba(239,68,68,.3);color:#ef4444;padding:6px 14px;border-radius:7px;font-size:12px;font-weight:600;cursor:pointer;font-family:inherit">
-          🗑️ Clear Cache
-        </button>
-      </div>
-    </div>
-    ${table}
-  </div>`;
-}
-
-// ── ACTIONS ───────────────────────────────────────────────────────────────────
-
-async function clearCache() {
-  await fetch('/api/cache/clear', { method: 'POST' });
-  alert('Cache cleared! Next question will fetch fresh data from kessc.edu.in');
-  load();
-}
-
-// ── UTILS ─────────────────────────────────────────────────────────────────────
-
-function escHtml(str) {
-  return str
+function esc(value) {
+  return String(value)
     .replace(/&/g, '&amp;')
     .replace(/</g, '&lt;')
     .replace(/>/g, '&gt;')
     .replace(/"/g, '&quot;');
+}
+
+const fmt = (n) => Number(n).toLocaleString();
+
+const TOPIC_TOKENS = {
+  bscit: 'B.Sc. IT', bcom: 'B.Com', mcom: 'M.Com', baf: 'BAF', bbi: 'BBI', bfm: 'BFM', bms: 'BMS', bba: 'BBA',
+  bmm: 'BMM', batm: 'BATM', bca: 'BCA', iot: 'IoT', ai: 'AI', atkt: 'ATKT', ojt: 'OJT', mern: 'MERN', naac: 'NAAC',
+};
+
+/** "bscit_sem6" → "B.Sc. IT sem 6" */
+function topicLabel(intent) {
+  const words = String(intent).split('_').map((w) => {
+    if (TOPIC_TOKENS[w]) return TOPIC_TOKENS[w];
+    const sem = w.match(/^sem(\d)$/);
+    return sem ? `sem ${sem[1]}` : w;
+  });
+  const text = words.join(' ');
+  return text.charAt(0).toUpperCase() + text.slice(1);
+}
+
+function pct(part, whole) {
+  return whole > 0 ? Math.round((part / whole) * 100) : 0;
+}
+
+// ── Sections ────────────────────────────────────────────────────────────────
+
+function render(d) {
+  const {
+    accuracy = 0, total_messages: total = 0, matched = 0, unmatched = 0,
+    top_intents: topIntents = [], daily = [], sessions = 0, unique_users: users = 0,
+    most_asked: mostAsked = [], first_use: firstUse = null, kb = {},
+    unmatched_questions: missed = [], unmatched_recorded: missedRecorded = 0,
+    feedback = { up: 0, down: 0 }, feedback_topics: feedbackTopics = [], feedback_recent_down: recentDown = [],
+  } = d;
+
+  if (total === 0) {
+    return `
+      <p class="state-msg">
+        No conversations yet. Figures appear here once the assistant has been used.
+        Open the <a href="/">home page</a> and ask a question to get started.
+      </p>
+      ${renderSystem(kb)}`;
+  }
+
+  return [
+    renderSummary({ accuracy, total, matched, unmatched, users, sessions, firstUse }),
+    `<div class="two-col">${renderDaily(daily)}${renderTopics(topIntents)}</div>`,
+    d.unmatched_questions && renderMissed({ missed, recorded: missedRecorded, unmatched }),
+    renderFeedback({ feedback, topics: feedbackTopics, recent: recentDown, showText: Boolean(d.feedback_recent_down) }),
+    d.most_asked && renderMostAsked(mostAsked),
+    renderSystem(kb),
+  ].filter(Boolean).join('');
+}
+
+function renderSummary({ accuracy, total, matched, unmatched, users, sessions, firstUse }) {
+  const cells = [
+    ['Match rate', `${accuracy}%`, `${fmt(matched)} of ${fmt(total)} found a topic. This does not check it was the right one.`],
+    ['Messages', fmt(total), 'All sessions'],
+    ['Not matched', fmt(unmatched), 'Fallback reply sent'],
+    ['Unique users', fmt(users), `${fmt(sessions)} sessions${firstUse ? ` since ${esc(firstUse)}` : ''}`],
+  ];
+  return `
+    <section class="summary" aria-label="Summary">
+      <dl>
+        ${cells.map(([label, value, note]) => `
+          <div>
+            <dt>${label}</dt>
+            <dd>${value}</dd>
+            <p>${note}</p>
+          </div>`).join('')}
+      </dl>
+    </section>`;
+}
+
+function renderMissed({ missed, recorded, unmatched }) {
+  let body;
+  if (unmatched === 0) {
+    body = '<p class="note">Every question so far found a topic.</p>';
+  } else if (!missed.length) {
+    body = '<p class="note">No unmatched questions have been recorded yet. They are listed here from now on.</p>';
+  } else {
+    const partial = recorded < unmatched
+      ? `<p class="note note--after">Only questions asked since tracking was added are listed (${fmt(recorded)} of ${fmt(unmatched)}).</p>`
+      : '';
+    body = `
+      <div class="table-wrap" tabindex="0" role="region" aria-label="Unmatched questions">
+        <table class="data">
+          <thead><tr><th scope="col" class="rank">#</th><th scope="col">Question</th><th scope="col" class="num">Times asked</th></tr></thead>
+          <tbody>
+            ${missed.map(([question, count], i) => `
+              <tr><td class="rank">${i + 1}</td><td>${esc(question)}</td><td class="num">${fmt(count)}</td></tr>`).join('')}
+          </tbody>
+        </table>
+      </div>${partial}`;
+  }
+  return `
+    <section class="block" aria-labelledby="missedTitle">
+      <h2 id="missedTitle">Questions the assistant couldn't match</h2>
+      <p class="note">These are the best candidates for new content. Add a phrase to an existing topic or create a new topic in the knowledge base.</p>
+      ${body}
+    </section>`;
+}
+
+function renderFeedback({ feedback, topics, recent, showText }) {
+  const total = feedback.up + feedback.down;
+  if (!total) {
+    return `
+      <section class="block" aria-labelledby="fbTitle">
+        <h2 id="fbTitle">Answer feedback</h2>
+        <p class="note">No ratings yet. People can mark each answer as helpful or not helpful in the chat.</p>
+      </section>`;
+  }
+
+  const topicRows = topics.length
+    ? `<div class="table-wrap" tabindex="0" role="region" aria-label="Topics rated not helpful">
+        <table class="data">
+          <thead><tr><th scope="col">Topic</th><th scope="col" class="num">Helpful</th><th scope="col" class="num">Not helpful</th></tr></thead>
+          <tbody>${topics.map((t) => `
+            <tr><th scope="row">${esc(topicLabel(t.intent))}</th><td class="num">${fmt(t.up)}</td><td class="num">${fmt(t.down)}</td></tr>`).join('')}
+          </tbody>
+        </table>
+      </div>`
+    : '<p class="note">No topic has been rated not helpful.</p>';
+
+  const recentRows = recent.length
+    ? `<ul class="recent">${recent.map((r) => `
+        <li><span>${esc(r.q || '(question not recorded)')}</span><span class="recent__meta">${esc(topicLabel(r.intent))}, ${esc(r.date)}</span></li>`).join('')}</ul>`
+    : '<p class="note">No questions have been marked not helpful.</p>';
+
+  return `
+    <section class="block" aria-labelledby="fbTitle">
+      <h2 id="fbTitle">Answer feedback</h2>
+      <div class="split-bar" role="img" aria-label="${feedback.up} of ${total} ratings were helpful">
+        <span class="split-bar__ok" style="--v:${pct(feedback.up, total)}%"></span>
+      </div>
+      <ul class="legend">
+        <li><span class="swatch swatch--ok"></span>Helpful: ${fmt(feedback.up)} of ${fmt(total)} (${pct(feedback.up, total)}%)</li>
+        <li><span class="swatch swatch--miss"></span>Not helpful: ${fmt(feedback.down)}</li>
+      </ul>
+      <div class="two-col two-col--tight">
+        <div><h3 class="sub">Topics rated not helpful</h3>${topicRows}</div>
+        ${showText ? `<div><h3 class="sub">Recent questions marked not helpful</h3>${recentRows}</div>` : ''}
+      </div>
+    </section>`;
+}
+
+function renderDaily(daily) {
+  const max = Math.max(...daily.map((x) => x.count), 1);
+  const columns = daily.map((day) => {
+    const date = new Date(`${day.date}T00:00:00`);
+    const weekday = date.toLocaleDateString([], { weekday: 'short' });
+    return `
+      <li>
+        <span class="chart__plot">
+          <span class="chart__value">${day.count}</span>
+          <span class="chart__bar" style="--v:${day.count ? Math.max(pct(day.count, max), 2) : 0}%"></span>
+        </span>
+        <span class="chart__label">${weekday} ${date.getDate()}</span>
+      </li>`;
+  }).join('');
+
+  return `
+    <section class="block" aria-labelledby="dailyTitle">
+      <h2 id="dailyTitle">Messages per day</h2>
+      <p class="note">Last 7 days.</p>
+      <ol class="chart">${columns}</ol>
+    </section>`;
+}
+
+function renderTopics(topIntents) {
+  const max = topIntents.length ? topIntents[0][1] : 1;
+  const body = topIntents.length
+    ? `<ol class="bars">${topIntents.map(([intent, count]) => `
+        <li>
+          <span>${esc(topicLabel(intent))}</span>
+          <span class="bars__count">${fmt(count)}</span>
+          <span class="bars__track"><span class="bars__fill" style="--v:${pct(count, max)}%"></span></span>
+        </li>`).join('')}</ol>`
+    : '<p class="note">No topics requested yet.</p>';
+
+  return `
+    <section class="block" aria-labelledby="topicsTitle">
+      <h2 id="topicsTitle">Most requested topics</h2>
+      ${body}
+    </section>`;
+}
+
+function renderMostAsked(mostAsked) {
+  if (!mostAsked.length) return '';
+  return `
+    <section class="block" aria-labelledby="askedTitle">
+      <h2 id="askedTitle">Most asked questions</h2>
+      <div class="table-wrap" tabindex="0" role="region" aria-label="Most asked questions">
+        <table class="data">
+          <thead><tr><th scope="col" class="rank">#</th><th scope="col">Question</th><th scope="col" class="num">Times asked</th></tr></thead>
+          <tbody>
+            ${mostAsked.map(([question, count], i) => `
+              <tr><td class="rank">${i + 1}</td><td>${esc(question)}</td><td class="num">${fmt(count)}</td></tr>`).join('')}
+          </tbody>
+        </table>
+      </div>
+    </section>`;
+}
+
+function renderSystem(kb) {
+  const stack = [
+    ['Backend', 'Python with Flask'],
+    ['Matching', 'Rule-based; no external AI service'],
+    ['Storage', 'SQLite database'],
+    ['Sessions', 'Cookie with an anonymous session ID'],
+    ['Front end', 'HTML, CSS and JavaScript modules, no framework'],
+    ['Data endpoint', 'GET /api/analytics'],
+  ];
+  const model = [
+    ['Topics', kb.topics ?? 'n/a'],
+    ['Phrase rules', kb.phrases ?? 'n/a'],
+    ['Synonym mappings', kb.synonyms ?? 'n/a'],
+    ['Typo tolerance', 'Words at least 80% similar'],
+    ['Phrase score', 'Exact: 10 points per word. Fuzzy (85% or more of words): up to 8 per word'],
+    ['Keyword score', 'Exact: 2 points per word. Fuzzy: up to 1.5'],
+  ];
+  const list = (rows) => `<dl class="spec">${rows.map(([k, v]) => `<div><dt>${k}</dt><dd>${v}</dd></div>`).join('')}</dl>`;
+
+  const open = document.querySelector('.system[open]') ? ' open' : '';
+  return `
+    <details class="system"${open}><summary>System and matching details</summary>
+    <div class="two-col">
+      <section class="block" aria-labelledby="stackTitle"><h2 id="stackTitle">System</h2>${list(stack)}</section>
+      <section class="block" aria-labelledby="modelTitle"><h2 id="modelTitle">Matching model</h2>${list(model)}</section>
+    </div></details>`;
 }

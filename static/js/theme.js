@@ -1,36 +1,34 @@
 /**
- * theme.js — Dark / light mode manager
- * Exports: initTheme(), toggleTheme()
+ * theme.js — light / dark theme.
+ * The initial theme is applied by an inline script in base.html (before first paint);
+ * this module keeps the toggle button in sync and persists an explicit choice.
  */
 
 const STORAGE_KEY = 'acadbot-theme';
 
-/**
- * Apply a theme ('light' | 'dark') to the document and update the toggle button.
- * @param {string} theme
- */
-export function applyTheme(theme) {
-  document.documentElement.setAttribute('data-theme', theme);
-  localStorage.setItem(STORAGE_KEY, theme);
+function currentTheme() {
+  return document.documentElement.getAttribute('data-theme') === 'dark' ? 'dark' : 'light';
+}
 
-  // Update any toggle buttons that exist on the page
-  document.querySelectorAll('.btn-theme').forEach((btn) => {
-    btn.textContent = theme === 'dark' ? '☀️' : '🌙';
+function syncToggle() {
+  const next = currentTheme() === 'dark' ? 'light' : 'dark';
+  document.querySelectorAll('#themeToggle').forEach((btn) => {
+    btn.setAttribute('aria-label', `Switch to ${next} theme`);
   });
 }
 
-/**
- * Toggle between light and dark.
- */
 export function toggleTheme() {
-  const current = document.documentElement.getAttribute('data-theme') ?? 'light';
-  applyTheme(current === 'dark' ? 'light' : 'dark');
+  const next = currentTheme() === 'dark' ? 'light' : 'dark';
+  document.documentElement.setAttribute('data-theme', next);
+  try {
+    localStorage.setItem(STORAGE_KEY, next);
+  } catch {
+    /* storage unavailable — theme still applies for this visit */
+  }
+  syncToggle();
 }
 
-/**
- * Initialise theme on page load, reading from localStorage.
- */
 export function initTheme() {
-  const saved = localStorage.getItem(STORAGE_KEY) ?? 'light';
-  applyTheme(saved);
+  syncToggle();
+  document.getElementById('themeToggle')?.addEventListener('click', toggleTheme);
 }
